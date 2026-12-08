@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -18,6 +19,86 @@ def include(package, launch_file, condition=None, arguments=None):
     )
 
 
+def _find_package_metadata(map_path: Path):
+    for directory in (map_path.parent, *map_path.parents):
+        candidate = directory / 'metadata.yaml'
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _validate_same_map_package(context):
+    """Prove the three asset paths come from one validated Map Package.
+
+    metadata.yaml is the only authority for cross-asset consistency. When it is
+    present above the navigation map, its SHA-256 table is enforced here: this
+    catches the documented failure mode of mixing a bag, PCD and PGM from
+    different mapping runs. Loose assets without a package remain usable only
+    with require_map_package_metadata:=false.
+    """
+    map_path = Path(os.path.expanduser(
+        LaunchConfiguration('map').perform(context))).resolve()
+    global_map = Path(os.path.expanduser(
+        LaunchConfiguration('global_map').perform(context))).resolve()
+    assets_value = LaunchConfiguration('relocalization_assets').perform(context).strip()
+    assets_dir = Path(os.path.expanduser(assets_value)).resolve() if assets_value else None
+    require_metadata = str(LaunchConfiguration(
+        'require_map_package_metadata').perform(context)).strip().lower() not in (
+            'false', '0', 'no')
+
+    metadata = _find_package_metadata(map_path)
+    if metadata is None:
+        message = (
+            f'no Map Package metadata.yaml found above {map_path}; the three asset '
+            'paths cannot be proven to come from the same package')
+        if require_metadata:
+            raise RuntimeError(
+                f'agt rviz field demo: {message}. Create a validated Map Package with '
+                'agt_map_manager create_map_package, or set '
+                'require_map_package_metadata:=false for a deliberate loose-asset run.')
+        print(f'[agt rviz field demo] WARNING: {message}')
+        return
+
+    try:
+        from agt_map_manager.map_package import validate_package
+    except ImportError as exc:
+        message = f'cannot import agt_map_manager for Map Package validation: {exc}'
+        if require_metadata:
+            raise RuntimeError(
+                f'agt rviz field demo: {message}. Install agt_map_manager or set '
+                'require_map_package_metadata:=false.')
+        print(f'[agt rviz field demo] WARNING: {message}')
+        return
+
+    package = validate_package(metadata, verify_hashes=True)
+    if not package.valid:
+        raise RuntimeError(
+            'agt rviz field demo: Map Package validation failed: '
+            f'{package.reason} ({metadata})')
+
+    mismatches = []
+    expected_nav = package.assets['navigation_map'].path.resolve()
+    expected_loc = package.assets['localization_map'].path.resolve()
+    if expected_nav != map_path:
+        mismatches.append(f'map={map_path} != package navigation_map={expected_nav}')
+    if expected_loc != global_map:
+        mismatches.append(f'global_map={global_map} != package localization_map={expected_loc}')
+    if assets_dir is not None:
+        reloc = package.assets.get('relocalization_assets')
+        if reloc is None:
+            mismatches.append('package metadata does not declare relocalization_assets')
+        elif reloc.path.resolve() != assets_dir:
+            mismatches.append(
+                f'relocalization_assets={assets_dir} != package asset={reloc.path.resolve()}')
+    if mismatches:
+        raise RuntimeError(
+            'agt rviz field demo: asset paths do not belong to the same Map Package: '
+            + '; '.join(mismatches))
+    print(
+        f'[agt rviz field demo] Map Package OK: {package.map_id}/{package.map_version} '
+        f'({package.package_path}, sha256 verified)')
+
+
 def _validate_required_files(context):
     required = {
         'map': LaunchConfiguration('map').perform(context),
@@ -33,6 +114,7 @@ def _validate_required_files(context):
         if not os.path.isdir(path):
             raise RuntimeError(
                 f'agt rviz field demo: relocalization_assets directory does not exist: {optional_assets!r}')
+    _validate_same_map_package(context)
     return []
 
 
@@ -70,6 +152,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('map', description='Absolute path to converted Nav2 map.yaml'),
         DeclareLaunchArgument('global_map', description='Absolute path to the matching final global_map.pcd'),
+        DeclareLaunchArgument(
+            'require_map_package_metadata', default_value='true',
+            description=(
+                'Fail fast unless the three asset paths match one validated Map Package '
+                '(metadata.yaml + SHA-256). Set false only for a deliberate loose-asset run.')),
         DeclareLaunchArgument(
             'relocalization_assets', default_value='',
             description='Optional output directory from build_relocalization_assets.'),

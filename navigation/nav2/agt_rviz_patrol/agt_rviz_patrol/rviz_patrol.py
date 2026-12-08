@@ -17,6 +17,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from agt_robot_interfaces.action import ExecuteInspectionMission
+from agt_robot_interfaces.msg import LocalizationStatus
 
 
 def yaw_from_quaternion(q):
@@ -37,6 +38,8 @@ class RvizPatrol(Node):
             'preset_file': '',
             'mission_dir': '~/.ros/agt_rviz_patrol',
             'home_settle_time': 0.5,
+            'localization_status_topic': '/agt/localization/status',
+            'localization_status_stale_sec': 1.0,
         }
         for k, v in defaults.items():
             self.declare_parameter(k, v)
@@ -45,12 +48,22 @@ class RvizPatrol(Node):
         self.base_frame = self.get_parameter('base_frame').value
         self.queue = []
         self.active_goal = None
+        self._loc_state = None
+        self._loc_rx_ns = 0
+        self._loc_odom_fresh = False
+        self._loc_correction_valid = False
         self.tf_buffer = Buffer(cache_time=Duration(seconds=30.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.client = ActionClient(self, ExecuteInspectionMission, self.get_parameter('mission_action').value)
         self.marker_pub = self.create_publisher(MarkerArray, '/agt/rviz_patrol/markers', 10)
         self.status_pub = self.create_publisher(String, '/agt/rviz_patrol/status', 10)
         self.create_subscription(PoseStamped, self.get_parameter('goal_topic').value, self.on_goal, 10)
+        self.create_subscription(
+            LocalizationStatus,
+            self.get_parameter('localization_status_topic').value,
+            self.on_localization_status,
+            20,
+        )
         self.create_service(Trigger, '/agt/rviz_patrol/clear', self.on_clear)
         self.create_service(Trigger, '/agt/rviz_patrol/start', self.on_start)
         self.create_service(Trigger, '/agt/rviz_patrol/cancel', self.on_cancel)
@@ -61,6 +74,25 @@ class RvizPatrol(Node):
         msg.data = text
         self.status_pub.publish(msg)
         self.get_logger().info(text)
+
+    def on_localization_status(self, msg):
+        self._loc_state = int(msg.state)
+        self._loc_odom_fresh = bool(msg.local_odom_fresh)
+        self._loc_correction_valid = bool(msg.global_correction_valid)
+        self._loc_rx_ns = self.get_clock().now().nanoseconds
+
+    def localization_gate_ok(self):
+        now_ns = self.get_clock().now().nanoseconds
+        if self._loc_rx_ns <= 0:
+            return False
+        if (now_ns - self._loc_rx_ns) / 1e9 > float(
+                self.get_parameter('localization_status_stale_sec').value):
+            return False
+        return (
+            self._loc_state == LocalizationStatus.STATE_LOCALIZED
+            and self._loc_odom_fresh
+            and self._loc_correction_valid
+        )
 
     def on_goal(self, msg):
         if msg.header.frame_id and msg.header.frame_id != self.global_frame:
@@ -171,6 +203,13 @@ class RvizPatrol(Node):
     def on_start(self, _req, response):
         if self.active_goal is not None:
             response.success, response.message = False, 'mission already active'
+            return response
+        if not self.localization_gate_ok():
+            response.success, response.message = (
+                False,
+                'localization not LOCALIZED with a valid global correction; '
+                'wait for relocalization and check /agt/localization/status')
+            self.publish_status('REFUSED localization not ready')
             return response
         if not self.queue:
             response.success, response.message = False, 'no RViz waypoints queued'

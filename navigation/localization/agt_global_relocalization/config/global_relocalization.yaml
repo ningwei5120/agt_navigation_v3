@@ -79,6 +79,33 @@ agt_global_relocalization:
       --local-map-radius-xy {local_map_radius_xy}
       --local-map-half-height {local_map_half_height}
       --min-local-map-points {min_local_map_points}
+
+    # Persistent native backend: one process keeps the loaded global map, the
+    # Polar Context database and the BBS voxel hierarchy resident across
+    # relocalization requests. The first request pays the load cost, later
+    # requests only run descriptor retrieval + BBS + GICP. A transport failure
+    # falls back to the one-shot command templates above and disables the
+    # persistent process after backend_restart_limit consecutive failures.
+    # backend_* values are sent with every request; keep them aligned with the
+    # one-shot templates until those templates are retired.
+    persistent_backend: true
+    candidate_sdk_serve_command: >-
+      ros2 run agt_global_relocalization_native candidate_bbs_gicp_localizer --serve
+    sdk_serve_command: >-
+      ros2 run agt_global_relocalization_native bbs_gicp_localizer --serve
+    backend_restart_limit: 3
+    backend_threads: 8
+    backend_map_leaf: 0.35
+    backend_scan_leaf: 0.35
+    backend_bbs_score_threshold: 0.05
+    backend_roll_pitch_range_deg: 0.0
+    backend_candidate_xy_radius: 4.0
+    backend_candidate_z_radius: 2.0
+    backend_candidate_yaw_range_deg: 0.0
+    backend_candidate_top_k: 2
+    backend_descriptor_prefilter: 40
+    backend_per_candidate_timeout_sec: 8.0
+    backend_gicp_max_corr: 2.0
     global_map: ""
     relocalization_assets: ""
     backend_local_map_radius_xy: 35.0

@@ -16,6 +16,27 @@ NATIVE_PREFIX="${AGT_NATIVE_PREFIX:-${WS_ROOT}/.agt_native}"
 # sibling packages such as livox_ros_driver2 and batch_lio.
 cd "${WS_ROOT}"
 
+# Workspace hygiene: colcon must never build from inside the source tree, and
+# src/ must not contain a second build/install/log set or symlinked package
+# copies. These stale artifacts shadow the real build and make "which tree am
+# I running?" failures silent, so treat them as a hard stop.
+hygiene_fail=0
+for stray in build install log; do
+  if [[ -d "${WS_ROOT}/src/${stray}" ]]; then
+    echo "HYGIENE: stray colcon ${stray}/ directory inside src/: ${WS_ROOT}/src/${stray}" >&2
+    hygiene_fail=1
+  fi
+done
+while IFS= read -r link; do
+  echo "HYGIENE: symlinked package entry under src/: ${link}" >&2
+  hygiene_fail=1
+done < <(find "${WS_ROOT}/src" -maxdepth 3 -type l 2>/dev/null)
+if [[ "$hygiene_fail" -ne 0 ]]; then
+  echo "FIELD BUILD SMOKE FAILED: workspace hygiene check. Remove the entries above" >&2
+  echo "(build from the workspace root only; keep experiments in git branches, not symlinked copies)." >&2
+  exit 6
+fi
+
 if [[ ! -f /opt/ros/humble/setup.bash ]]; then
   echo "ERROR: /opt/ros/humble/setup.bash not found. Run this on Ubuntu 22.04 / ROS 2 Humble." >&2
   exit 2

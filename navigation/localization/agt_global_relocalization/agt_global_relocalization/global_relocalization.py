@@ -3,11 +3,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import select
 import shlex
 import subprocess
 import tempfile
+import time
 from collections import deque
 from pathlib import Path
+
+import numpy as np
 
 import rclpy
 from agt_batch_lio_adapter.extrinsics import (
@@ -26,6 +30,116 @@ from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Empty, String, Header
 from tf2_ros import Buffer, TransformException, TransformListener
+
+
+class ServeBackendError(RuntimeError):
+    """Transport-level failure of the persistent native relocalization backend."""
+
+
+class _ServeBackend:
+    """Long-lived native relocalization process with a line-based JSON protocol.
+
+    The first request pays map, Polar Context and BBS asset loading; later
+    requests reuse the cached native state. The client never trusts the
+    process blindly: transport failures, silent exits and timeouts raise
+    ServeBackendError so the caller can fall back to the one-shot command.
+    """
+
+    def __init__(self, logger):
+        self._logger = logger
+        self._proc = None
+        self._command = ''
+        self._buffer = b''
+
+    def _ensure(self, command):
+        if self._proc is not None and self._proc.poll() is None and self._command == command:
+            return self._proc
+        self.close()
+        self._command = command
+        self._buffer = b''
+        try:
+            self._proc = subprocess.Popen(
+                shlex.split(command),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+            )
+        except OSError as exc:
+            self._proc = None
+            raise ServeBackendError(f'cannot start persistent backend: {exc}') from exc
+        self._logger.info('persistent relocalization backend started: %s', command)
+        return self._proc
+
+    def request(self, command, payload, timeout_sec):
+        proc = self._ensure(command)
+        line = json.dumps(payload, ensure_ascii=False) + '\n'
+        try:
+            if proc.stdin is None:
+                raise OSError('stdin pipe unavailable')
+            proc.stdin.write(line.encode('utf-8'))
+            proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise ServeBackendError(f'persistent backend stdin closed: {exc}') from exc
+
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        stdout = proc.stdout
+        if stdout is None:
+            self.close()
+            raise ServeBackendError('persistent backend stdout pipe unavailable')
+        while True:
+            newline = self._buffer.find(b'\n')
+            if newline >= 0:
+                payload_bytes = self._buffer[:newline]
+                self._buffer = self._buffer[newline + 1:]
+                text = payload_bytes.decode('utf-8', 'replace').strip()
+                if not text:
+                    continue
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise ServeBackendError(
+                        f'persistent backend returned non-JSON output: {text[:200]!r}') from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self.close()
+                raise ServeBackendError('persistent backend response timed out')
+            try:
+                ready, _, _ = select.select([stdout], [], [], remaining)
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise ServeBackendError(f'persistent backend pipe error: {exc}') from exc
+            if not ready:
+                continue
+            chunk = os.read(stdout.fileno(), 1 << 16)
+            if not chunk:
+                self.close()
+                raise ServeBackendError('persistent backend exited without a response')
+            self._buffer += chunk
+
+    def close(self):
+        proc, self._proc = self._proc, None
+        self._command = ''
+        self._buffer = b''
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 class GlobalRelocalization(Node):
@@ -57,6 +171,31 @@ class GlobalRelocalization(Node):
         p('map_status_topic', '/agt/map/status')
         p('sdk_command', '')
         p('candidate_sdk_command', '')
+        # Persistent native backend: one process keeps the loaded global map,
+        # Polar Context database and BBS voxel hierarchy resident across
+        # relocalization requests. Transport failures fall back to the one-shot
+        # command templates below.
+        p('persistent_backend', True)
+        p(
+            'candidate_sdk_serve_command',
+            'ros2 run agt_global_relocalization_native candidate_bbs_gicp_localizer --serve')
+        p('sdk_serve_command',
+          'ros2 run agt_global_relocalization_native bbs_gicp_localizer --serve')
+        p('backend_restart_limit', 3)
+        # Values sent to the persistent backend. Keep them aligned with the
+        # one-shot command templates until those templates are retired.
+        p('backend_threads', 8)
+        p('backend_map_leaf', 0.35)
+        p('backend_scan_leaf', 0.35)
+        p('backend_bbs_score_threshold', 0.05)
+        p('backend_roll_pitch_range_deg', 0.0)
+        p('backend_candidate_xy_radius', 4.0)
+        p('backend_candidate_z_radius', 2.0)
+        p('backend_candidate_yaw_range_deg', 0.0)
+        p('backend_candidate_top_k', 2)
+        p('backend_descriptor_prefilter', 40)
+        p('backend_per_candidate_timeout_sec', 8.0)
+        p('backend_gicp_max_corr', 2.0)
         p('global_map', '')
         p('relocalization_assets', '')
         p('backend_local_map_radius_xy', 35.0)
@@ -99,6 +238,9 @@ class GlobalRelocalization(Node):
         self._base_link_compatibility_warned = False
         self._body_aligned_alias_warned = False
         self._body_to_base_cache = None
+        self._serve = _ServeBackend(self.get_logger())
+        self._serve_failures = 0
+        self._serve_disabled = False
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, self.get_parameter('output_pose_topic').value, 10)
@@ -120,6 +262,13 @@ class GlobalRelocalization(Node):
             self.on_map_status,
             map_qos,
         )
+
+    def destroy_node(self):
+        try:
+            self._serve.close()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not throw
+            self.get_logger().warning(f'closing persistent backend failed: {exc}')
+        super().destroy_node()
 
     def on_cloud(self, msg):
         self.clouds.append(msg)
@@ -261,23 +410,6 @@ class GlobalRelocalization(Node):
                 self._rearm_auto_request(clear_clouds=True)
 
     @staticmethod
-    def transform_xyz(x, y, z, transform):
-        tr = transform.transform.translation
-        qr = transform.transform.rotation
-        qx, qy, qz, qw = qr.x, qr.y, qr.z, qr.w
-        qn = math.sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
-        if qn < 1e-12:
-            raise RuntimeError('invalid zero TF quaternion')
-        qx, qy, qz, qw = qx/qn, qy/qn, qz/qn, qw/qn
-        tx = 2.0 * (qy*z - qz*y)
-        ty = 2.0 * (qz*x - qx*z)
-        tz = 2.0 * (qx*y - qy*x)
-        rx = x + qw*tx + (qy*tz - qz*ty)
-        ry = y + qw*ty + (qz*tx - qx*tz)
-        rz = z + qw*tz + (qx*ty - qy*tx)
-        return rx + tr.x, ry + tr.y, rz + tr.z
-
-    @staticmethod
     def _normalized_xyzw(values, name):
         if len(values) != 4:
             raise RuntimeError(f'{name} must contain exactly four xyzw values')
@@ -296,6 +428,18 @@ class GlobalRelocalization(Node):
         return (x + qw*tx + (qy*tz - qz*ty),
                 y + qw*ty + (qz*tx - qx*tz),
                 z + qw*tz + (qx*ty - qy*tx))
+
+    @staticmethod
+    def _rotation_matrix_xyzw(qx, qy, qz, qw):
+        norm = math.sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
+        if norm <= 1e-12:
+            raise RuntimeError('invalid zero quaternion')
+        qx, qy, qz, qw = qx/norm, qy/norm, qz/norm, qw/norm
+        return np.array([
+            [1.0 - 2.0*(qy*qy + qz*qz), 2.0*(qx*qy - qz*qw), 2.0*(qx*qz + qy*qw)],
+            [2.0*(qx*qy + qz*qw), 1.0 - 2.0*(qx*qx + qz*qz), 2.0*(qy*qz - qx*qw)],
+            [2.0*(qx*qz - qy*qw), 2.0*(qy*qz + qx*qw), 1.0 - 2.0*(qx*qx + qy*qy)],
+        ])
 
     @staticmethod
     def compose_pose(first, second):
@@ -416,10 +560,40 @@ class GlobalRelocalization(Node):
             return self.compose_pose(query_pose, self.body_to_base_pose())
         raise RuntimeError(f'unsupported query pose conversion mode: {mode!r}')
 
+    @staticmethod
+    def _cloud_xyz_intensity(cloud):
+        """Read a PointCloud2 into an (N, 4) float64 x/y/z/intensity array."""
+        names = {field.name for field in cloud.fields}
+        requested = ('x', 'y', 'z', 'intensity') if 'intensity' in names else ('x', 'y', 'z')
+        read_numpy = getattr(point_cloud2, 'read_points_numpy', None)
+        columns = None
+        if read_numpy is not None:
+            try:
+                data = read_numpy(cloud, field_names=requested, skip_nans=False)
+                if isinstance(data, np.ndarray) and data.dtype.names:
+                    if data.size == 0:
+                        columns = np.zeros((0, len(requested)), dtype=np.float64)
+                    else:
+                        columns = np.stack([data[name] for name in requested], axis=1)
+                else:
+                    arr = np.asarray(data)
+                    if arr.ndim == 2 and arr.shape[1] == len(requested):
+                        columns = arr
+            except Exception:  # noqa: BLE001 - older sensor_msgs_py versions
+                columns = None
+        if columns is None:
+            rows = [tuple(map(float, row)) for row in
+                    point_cloud2.read_points(cloud, field_names=requested, skip_nans=False)]
+            columns = np.asarray(rows, dtype=np.float64) if rows else \
+                np.zeros((0, len(requested)), dtype=np.float64)
+        columns = np.asarray(columns, dtype=np.float64)
+        if columns.ndim != 2 or columns.shape[1] == 0:
+            raise RuntimeError('relocalization scan has an unsupported PointCloud2 layout')
+        if columns.shape[1] == 3:
+            columns = np.hstack([columns, np.zeros((columns.shape[0], 1), dtype=np.float64)])
+        return columns
+
     def merged_points(self):
-        rows = []
-        raw_rows = []
-        transform_records = []
         capture_contract = bool(str(self.get_parameter('cloud_contract_capture_dir').value).strip())
         max_points = int(self.get_parameter('max_points').value)
         min_range = float(self.get_parameter('query_min_range_m').value)
@@ -430,27 +604,10 @@ class GlobalRelocalization(Node):
         mode, query_frame, fixed_transform = self.query_frame_contract()
         timeout = Duration(seconds=float(self.get_parameter('tf_timeout_sec').value))
 
-        def finalize():
-            self.last_query_raw_points = len(rows)
-            if capture_contract:
-                self.last_query_cloud_contract = {
-                    'query_frame': query_frame,
-                    'raw_rows': raw_rows,
-                    'transformed_rows': list(rows),
-                    'transforms': transform_records,
-                }
-            if voxel_leaf <= 0.0:
-                return rows
-            voxels = {}
-            for row in rows:
-                key = (
-                    math.floor(row[0] / voxel_leaf),
-                    math.floor(row[1] / voxel_leaf),
-                    math.floor(row[2] / voxel_leaf),
-                )
-                if key not in voxels:
-                    voxels[key] = row
-            return list(voxels.values())
+        chunks = []
+        raw_chunks = []
+        transform_records = []
+        total = 0
 
         for cloud in list(self.clouds):
             if not cloud.header.frame_id:
@@ -467,20 +624,15 @@ class GlobalRelocalization(Node):
                     raise RuntimeError(
                         f'cannot transform relocalization scan {cloud.header.frame_id} -> {query_frame}: {exc}'
                     ) from exc
-            else:
-                transform = None
-
-            if capture_contract:
-                if transform is None:
-                    transform_records.append({
-                        'source_frame': cloud.header.frame_id, 'target_frame': query_frame,
-                        'stamp_ns': int(cloud.header.stamp.sec) * 1_000_000_000 + int(cloud.header.stamp.nanosec),
-                        'source': 'mapping-era parameter T_body_livox',
-                        'translation': [fixed_transform['x'], fixed_transform['y'], fixed_transform['z']],
-                        'quaternion_xyzw': [fixed_transform['qx'], fixed_transform['qy'],
-                                            fixed_transform['qz'], fixed_transform['qw']],
-                    })
-                else:
+                rotation = self._rotation_matrix_xyzw(
+                    transform.transform.rotation.x, transform.transform.rotation.y,
+                    transform.transform.rotation.z, transform.transform.rotation.w)
+                translation = np.array([
+                    transform.transform.translation.x,
+                    transform.transform.translation.y,
+                    transform.transform.translation.z,
+                ], dtype=np.float64)
+                if capture_contract:
                     tr = transform.transform.translation
                     qr = transform.transform.rotation
                     transform_records.append({
@@ -490,59 +642,103 @@ class GlobalRelocalization(Node):
                         'translation': [tr.x, tr.y, tr.z],
                         'quaternion_xyzw': [qr.x, qr.y, qr.z, qr.w],
                     })
+            else:
+                rotation = self._rotation_matrix_xyzw(
+                    fixed_transform['qx'], fixed_transform['qy'],
+                    fixed_transform['qz'], fixed_transform['qw'])
+                translation = np.array(
+                    [fixed_transform['x'], fixed_transform['y'], fixed_transform['z']],
+                    dtype=np.float64)
+                if capture_contract:
+                    transform_records.append({
+                        'source_frame': cloud.header.frame_id,
+                        'target_frame': query_frame,
+                        'stamp_ns': int(cloud.header.stamp.sec) * 1_000_000_000 + int(cloud.header.stamp.nanosec),
+                        'source': 'mapping-era parameter T_body_livox',
+                        'translation': [fixed_transform['x'], fixed_transform['y'], fixed_transform['z']],
+                        'quaternion_xyzw': [fixed_transform['qx'], fixed_transform['qy'],
+                                            fixed_transform['qz'], fixed_transform['qw']],
+                    })
 
-            names = [f.name for f in cloud.fields]
-            requested = ('x', 'y', 'z', 'intensity') if 'intensity' in names else ('x', 'y', 'z')
-            for pt in point_cloud2.read_points(cloud, field_names=requested, skip_nans=True):
-                x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
-                intensity = float(pt[3]) if len(pt) > 3 else 0.0
-                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
-                    range_sq = x*x + y*y + z*z
-                    if range_sq < min_range_sq or range_sq > max_range_sq:
-                        continue
-                    if capture_contract:
-                        raw_rows.append((x, y, z, intensity))
-                    if transform is None:
-                        x, y, z = self._rotate_xyz(x, y, z, (
-                            fixed_transform['qx'], fixed_transform['qy'],
-                            fixed_transform['qz'], fixed_transform['qw']))
-                        x += fixed_transform['x']; y += fixed_transform['y']; z += fixed_transform['z']
-                    else:
-                        x, y, z = self.transform_xyz(x, y, z, transform)
-                    rows.append((x, y, z, intensity))
-                if len(rows) >= max_points:
-                    return finalize()
-        return finalize()
+            points = self._cloud_xyz_intensity(cloud)
+            if points.shape[0] == 0:
+                continue
+            xyz = points[:, :3]
+            finite = np.isfinite(xyz).all(axis=1)
+            range_sq = np.einsum('ij,ij->i', xyz, xyz)
+            mask = finite & (range_sq >= min_range_sq) & (range_sq <= max_range_sq)
+            selected = points[mask]
+            if selected.shape[0] == 0:
+                continue
+            if capture_contract:
+                raw_chunks.append(selected.copy())
+            transformed = selected[:, :3] @ rotation.T + translation
+            chunks.append(np.hstack([transformed, selected[:, 3:4]]))
+            total += int(selected.shape[0])
+            if total >= max_points:
+                break
+
+        if chunks:
+            rows = np.vstack(chunks)[:max_points]
+        else:
+            rows = np.zeros((0, 4), dtype=np.float64)
+        self.last_query_raw_points = int(rows.shape[0])
+
+        if capture_contract:
+            raw = np.vstack(raw_chunks)[:max_points] if raw_chunks else np.zeros((0, 4))
+            self.last_query_cloud_contract = {
+                'query_frame': query_frame,
+                'raw_rows': raw.tolist(),
+                'transformed_rows': rows.tolist(),
+                'transforms': transform_records,
+            }
+
+        if voxel_leaf <= 0.0 or rows.shape[0] == 0:
+            return rows
+        keys = np.floor(rows[:, :3] / voxel_leaf).astype(np.int64)
+        _, first_index = np.unique(keys, axis=0, return_index=True)
+        return rows[np.sort(first_index)]
 
     @staticmethod
     def cloud_message(rows, stamp, frame):
-        fields = [PointField(name=n, offset=i * 4, datatype=PointField.FLOAT32, count=1)
-                  for i, n in enumerate(('x', 'y', 'z', 'intensity'))]
-        header = Header()
-        header.stamp = stamp
-        header.frame_id = frame
-        return point_cloud2.create_cloud(header, fields, rows)
+        rows = np.asarray(rows, dtype=np.float32).reshape(-1, 4)
+        msg = PointCloud2()
+        msg.header.stamp = stamp
+        msg.header.frame_id = frame
+        msg.height = 1
+        msg.width = int(rows.shape[0])
+        msg.fields = [
+            PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+            PointField(name='intensity', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.is_bigendian = False
+        msg.point_step = 16
+        msg.row_step = 16 * msg.width
+        msg.is_dense = True
+        msg.data = np.ascontiguousarray(rows, dtype=np.float32).tobytes()
+        return msg
 
     @staticmethod
     def apply_pose(rows, xyz, q):
-        qx, qy, qz, qw = q
-        out = []
-        for x, y, z, intensity in rows:
-            tx = 2.0 * (qy*z - qz*y); ty = 2.0 * (qz*x - qx*z); tz = 2.0 * (qx*y - qy*x)
-            out.append((x + qw*tx + (qy*tz - qz*ty) + xyz[0],
-                        y + qw*ty + (qz*tx - qx*tz) + xyz[1],
-                        z + qw*tz + (qx*ty - qy*tx) + xyz[2], intensity))
+        rows = np.asarray(rows, dtype=np.float64)
+        if rows.shape[0] == 0:
+            return rows.copy()
+        rotation = GlobalRelocalization._rotation_matrix_xyzw(q[0], q[1], q[2], q[3])
+        out = rows.copy()
+        out[:, :3] = rows[:, :3] @ rotation.T + np.asarray(xyz, dtype=np.float64)
         return out
 
     @staticmethod
     def write_ascii_pcd(path: Path, rows):
+        rows = np.asarray(rows, dtype=np.float64).reshape(-1, 4)
         with path.open('w', encoding='utf-8') as f:
             f.write('# .PCD v0.7\nVERSION 0.7\nFIELDS x y z intensity\nSIZE 4 4 4 4\n')
             f.write('TYPE F F F F\nCOUNT 1 1 1 1\n')
-            f.write(f'WIDTH {len(rows)}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\n')
-            f.write(f'POINTS {len(rows)}\nDATA ascii\n')
-            for x, y, z, intensity in rows:
-                f.write(f'{x:.6f} {y:.6f} {z:.6f} {intensity:.3f}\n')
+            f.write(f'WIDTH {rows.shape[0]}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\n')
+            f.write(f'POINTS {rows.shape[0]}\nDATA ascii\n')
+            np.savetxt(f, rows, fmt='%.6f %.6f %.6f %.3f')
 
     def resolve_map_inputs(self):
         global_map = os.path.expanduser(str(self.get_parameter('global_map').value)).strip()
@@ -583,6 +779,55 @@ class GlobalRelocalization(Node):
                 f'current={current.map_id}/{current.map_version}@{int(current.generation)})'
             )
 
+    def _backend_payload(self, scan_pcd, global_map, assets_dir, timeout,
+                         use_candidate, bbs_mode, base_from_body):
+        payload = {
+            'op': 'localize',
+            'map': str(global_map),
+            'scan': str(scan_pcd),
+            'assets_dir': str(assets_dir),
+            'timeout_sec': float(timeout),
+            'local_map_radius_xy': float(
+                self.get_parameter('backend_local_map_radius_xy').value),
+            'local_map_half_height': float(
+                self.get_parameter('backend_local_map_half_height').value),
+            'min_local_map_points': int(
+                self.get_parameter('backend_min_local_map_points').value),
+            'threads': int(self.get_parameter('backend_threads').value),
+        }
+        if use_candidate:
+            payload.update({
+                'map_leaf': float(self.get_parameter('backend_map_leaf').value),
+                'scan_leaf': float(self.get_parameter('backend_scan_leaf').value),
+                'bbs_score_threshold': float(
+                    self.get_parameter('backend_bbs_score_threshold').value),
+                'roll_pitch_range_deg': float(
+                    self.get_parameter('backend_roll_pitch_range_deg').value),
+                'candidate_xy_radius': float(
+                    self.get_parameter('backend_candidate_xy_radius').value),
+                'candidate_z_radius': float(
+                    self.get_parameter('backend_candidate_z_radius').value),
+                'candidate_yaw_range_deg': float(
+                    self.get_parameter('backend_candidate_yaw_range_deg').value),
+                'candidate_top_k': int(
+                    self.get_parameter('backend_candidate_top_k').value),
+                'descriptor_prefilter': int(
+                    self.get_parameter('backend_descriptor_prefilter').value),
+                'per_candidate_timeout': float(
+                    self.get_parameter('backend_per_candidate_timeout_sec').value),
+                'gicp_max_corr': float(
+                    self.get_parameter('backend_gicp_max_corr').value),
+                'bbs_query_frame_mode': bbs_mode,
+                'base_from_body_tx': float(base_from_body['x']),
+                'base_from_body_ty': float(base_from_body['y']),
+                'base_from_body_tz': float(base_from_body['z']),
+                'base_from_body_qx': float(base_from_body['qx']),
+                'base_from_body_qy': float(base_from_body['qy']),
+                'base_from_body_qz': float(base_from_body['qz']),
+                'base_from_body_qw': float(base_from_body['qw']),
+            })
+        return payload
+
     def run_once(self):
         mode, query_frame, _fixed_transform = self.query_frame_contract()
         bbs_mode, _alias = self.normalize_query_frame_mode(
@@ -614,35 +859,18 @@ class GlobalRelocalization(Node):
         if assets_dir and not Path(assets_dir).is_dir():
             raise RuntimeError(f'relocalization_assets directory not found: {assets_dir!r}')
 
+        # The candidate backend needs T_base_body in base_link compatibility
+        # mode to convert formal T_map_body candidates before matching. In
+        # mapping_body mode it is harmless but keeping the same derived value
+        # makes the backend contract deterministic in both modes.
+        base_from_body = self.inverse_pose(self.body_to_base_pose())
+
         work = Path(os.path.expanduser(str(self.get_parameter('work_dir').value)))
         work.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='query_', dir=work) as td:
             scan_pcd = Path(td) / 'query_scan.pcd'
             self.write_ascii_pcd(scan_pcd, rows)
             timeout = float(self.get_parameter('sdk_timeout_sec').value)
-            assets_arg = f'--assets-dir {shlex.quote(assets_dir)}' if assets_dir else ''
-            # The candidate backend needs T_base_body in base_link
-            # compatibility mode to convert formal T_map_body candidates before
-            # matching. In mapping_body mode it is harmless but keeping the same
-            # derived value makes the CLI contract deterministic in both modes.
-            base_from_body = self.inverse_pose(self.body_to_base_pose())
-            cmd = command_template.format(
-                scan_pcd=str(scan_pcd),
-                global_map=global_map,
-                timeout_sec=timeout,
-                assets_arg=assets_arg,
-                local_map_radius_xy=float(self.get_parameter('backend_local_map_radius_xy').value),
-                local_map_half_height=float(self.get_parameter('backend_local_map_half_height').value),
-                min_local_map_points=int(self.get_parameter('backend_min_local_map_points').value),
-                bbs_query_frame_mode=bbs_mode,
-                base_from_body_tx=base_from_body['x'],
-                base_from_body_ty=base_from_body['y'],
-                base_from_body_tz=base_from_body['z'],
-                base_from_body_qx=base_from_body['qx'],
-                base_from_body_qy=base_from_body['qy'],
-                base_from_body_qz=base_from_body['qz'],
-                base_from_body_qw=base_from_body['qw'],
-            )
             self.status(
                 'BBS_SEARCHING',
                 'calling 3D relocalization backend',
@@ -655,18 +883,72 @@ class GlobalRelocalization(Node):
                 bbs_query_frame_mode=bbs_mode,
                 assets=bool(assets_dir),
                 backend=backend_name,
+                persistent=bool(self.get_parameter('persistent_backend').value),
                 map_id=map_id,
                 map_version=map_version,
                 map_generation=generation,
             )
-            proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=timeout, check=False)
-            if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or 'no backend diagnostics'
-                raise RuntimeError(f'backend returned {proc.returncode}: {detail}')
-            try:
-                result = json.loads(proc.stdout.strip().splitlines()[-1])
-            except Exception as exc:
-                raise RuntimeError(f'backend stdout must end with JSON result: {exc}') from exc
+
+            result = None
+            backend_mode = 'oneshot'
+            persistent = bool(self.get_parameter('persistent_backend').value)
+            serve_command = (
+                str(self.get_parameter('candidate_sdk_serve_command').value).strip()
+                if use_candidate_backend
+                else str(self.get_parameter('sdk_serve_command').value).strip())
+            if persistent and serve_command and not self._serve_disabled:
+                payload = self._backend_payload(
+                    scan_pcd=scan_pcd,
+                    global_map=global_map,
+                    assets_dir=assets_dir or '',
+                    timeout=timeout,
+                    use_candidate=use_candidate_backend,
+                    bbs_mode=bbs_mode,
+                    base_from_body=base_from_body,
+                )
+                try:
+                    result = self._serve.request(serve_command, payload, timeout + 5.0)
+                    backend_mode = 'persistent'
+                    self._serve_failures = 0
+                except ServeBackendError as exc:
+                    self._serve_failures += 1
+                    limit = max(1, int(self.get_parameter('backend_restart_limit').value))
+                    self.get_logger().warning(
+                        f'persistent relocalization backend failed '
+                        f'({self._serve_failures}/{limit}): {exc}; '
+                        'falling back to the one-shot command')
+                    if self._serve_failures >= limit:
+                        self._serve_disabled = True
+                        self.get_logger().error(
+                            'persistent relocalization backend disabled until node restart')
+
+            if result is None:
+                assets_arg = f'--assets-dir {shlex.quote(assets_dir)}' if assets_dir else ''
+                cmd = command_template.format(
+                    scan_pcd=str(scan_pcd),
+                    global_map=global_map,
+                    timeout_sec=timeout,
+                    assets_arg=assets_arg,
+                    local_map_radius_xy=float(self.get_parameter('backend_local_map_radius_xy').value),
+                    local_map_half_height=float(self.get_parameter('backend_local_map_half_height').value),
+                    min_local_map_points=int(self.get_parameter('backend_min_local_map_points').value),
+                    bbs_query_frame_mode=bbs_mode,
+                    base_from_body_tx=base_from_body['x'],
+                    base_from_body_ty=base_from_body['y'],
+                    base_from_body_tz=base_from_body['z'],
+                    base_from_body_qx=base_from_body['qx'],
+                    base_from_body_qy=base_from_body['qy'],
+                    base_from_body_qz=base_from_body['qz'],
+                    base_from_body_qw=base_from_body['qw'],
+                )
+                proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=timeout, check=False)
+                if proc.returncode != 0:
+                    detail = proc.stderr.strip() or proc.stdout.strip() or 'no backend diagnostics'
+                    raise RuntimeError(f'backend returned {proc.returncode}: {detail}')
+                try:
+                    result = json.loads(proc.stdout.strip().splitlines()[-1])
+                except Exception as exc:
+                    raise RuntimeError(f'backend stdout must end with JSON result: {exc}') from exc
 
         # A map switch invalidates the semantic frame of the pose even when the
         # backend computation itself succeeded. Never publish an old-map pose.
@@ -764,6 +1046,8 @@ class GlobalRelocalization(Node):
             published_pose_T_map_base=base_result,
             bbs_elapsed_ms=result.get('bbs_elapsed_ms'),
             backend=backend_name,
+            backend_mode=backend_mode,
+            map_cache_reused=result.get('map_cache_reused'),
             candidate_patch=result.get('candidate_patch'),
             descriptor_similarity=result.get('descriptor_similarity'),
             descriptor_yaw_seed_deg=result.get('descriptor_yaw_seed_deg'),

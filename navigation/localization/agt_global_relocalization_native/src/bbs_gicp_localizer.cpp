@@ -3,7 +3,9 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -18,6 +20,8 @@
 
 #include <cpu_bbs3d/bbs3d.hpp>
 #include <small_gicp/registration/registration_helper.hpp>
+
+#include <agt_global_relocalization_native/serve_request.hpp>
 
 namespace fs = std::filesystem;
 
@@ -42,13 +46,28 @@ struct Options {
   bool diagnostic{false};
   double xy_range{-1.0};
   double yaw_range_deg{-1.0};
+  bool serve{false};
+};
+
+struct MapCache {
+  std::string key;
+  pcl::PointCloud<pcl::PointXYZ>::Ptr map_cloud;
+  std::vector<Eigen::Vector3d> map_points;
+  std::unique_ptr<cpu::BBS3D> bbs;
+  bool bbs_assets_loaded{false};
+};
+
+struct QueryOutcome {
+  std::string json;
+  int code{0};
+  bool success{false};
 };
 
 void usage() {
   std::cerr << "Usage: bbs_gicp_localizer --map MAP.pcd --scan SCAN.pcd [--assets-dir DIR] [--timeout SEC]"
             << " [--roll-pitch-range-deg DEG] [--bbs-score-threshold 0..1]"
             << " [--local-map-radius-xy M] [--local-map-half-height M]"
-            << " [--diagnostic --xy-range M --yaw-range-deg DEG]" << std::endl;
+            << " [--diagnostic --xy-range M --yaw-range-deg DEG] [--serve]" << std::endl;
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -76,8 +95,10 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--diagnostic") o.diagnostic = true;
     else if (a == "--xy-range") o.xy_range = std::stod(next());
     else if (a == "--yaw-range-deg") o.yaw_range_deg = std::stod(next());
+    else if (a == "--serve") o.serve = true;
     else throw std::runtime_error("unknown argument: " + a);
   }
+  if (o.serve) return true;
   return !o.map.empty() && !o.scan.empty();
 }
 
@@ -96,7 +117,7 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr downsample(
   vg.setLeafSize(static_cast<float>(leaf), static_cast<float>(leaf), static_cast<float>(leaf));
   vg.setInputCloud(raw);
   vg.filter(*out);
-  if (out->empty()) throw std::runtime_error("empty PCD after downsample");
+  if (out->empty()) throw std::runtime_error("empty cloud after downsample");
   return out;
 }
 
@@ -127,10 +148,6 @@ std::vector<Eigen::Vector3d> crop_local_map(
   return local;
 }
 
-void emit_failure(const std::string& message) {
-  std::cout << "{\"success\":false,\"message\":\"" << message << "\"}" << std::endl;
-}
-
 std::size_t count_voxels(const std::vector<Eigen::Vector3d>& points, double resolution) {
   std::set<std::tuple<long long, long long, long long>> voxels;
   for (const auto& p : points) {
@@ -157,13 +174,206 @@ std::size_t estimate_candidates(
   return translations * yaw_divisions;
 }
 
-void emit_diagnostic(
-  const Options& o, const std::vector<Eigen::Vector3d>& map_points,
-  const std::vector<Eigen::Vector3d>& scan_points, cpu::BBS3D& bbs,
-  bool localized, const std::string& timeout_reason) {
+std::string file_stamp(const fs::path& path) {
+  std::error_code ec_size;
+  std::error_code ec_time;
+  const auto size = fs::file_size(path, ec_size);
+  const auto time = fs::last_write_time(path, ec_time);
+  if (ec_size || ec_time) return "missing";
+  return std::to_string(static_cast<long long>(size)) + "@" +
+    std::to_string(static_cast<long long>(time.time_since_epoch().count()));
+}
+
+std::string make_cache_key(const Options& o) {
+  std::string key = o.map + "|" + o.assets_dir + "|leaf=" +
+    std::to_string(o.map_leaf) + "|res=" + std::to_string(o.bbs_min_level_res) +
+    "|lvl=" + std::to_string(o.bbs_max_level);
+  key += "|map=" + file_stamp(o.map);
+  if (!o.assets_dir.empty()) {
+    const fs::path assets(o.assets_dir);
+    key += "|ds=" + file_stamp(assets / "global_map_downsampled.pcd");
+    key += "|voxel=" + file_stamp(assets / "voxelmaps_coords" / "voxel_params.txt");
+  }
+  return key;
+}
+
+bool prepare_cache(const Options& o, MapCache& cache) {
+  const std::string key = make_cache_key(o);
+  if (cache.key == key && cache.bbs) {
+    return true;
+  }
+
+  // Prefer the offline downsampled map when available. The original PCD remains a
+  // fallback so early field bringup is not blocked on asset generation.
+  std::string map_for_runtime = o.map;
+  if (!o.assets_dir.empty()) {
+    const fs::path candidate = fs::path(o.assets_dir) / "global_map_downsampled.pcd";
+    if (fs::is_regular_file(candidate)) map_for_runtime = candidate.string();
+  }
+  const auto map_raw = load_cloud(map_for_runtime);
+  cache.map_cloud = (map_for_runtime == o.map) ? downsample(map_raw, o.map_leaf) : map_raw;
+  cache.map_points = to_eigen(*cache.map_cloud);
+
+  // Stage 1 state: true no-initial-pose global coarse search. Prefer a
+  // prebuilt hierarchical voxel map; otherwise build it from the PCD for
+  // compatibility with first bringup. The hierarchy stays resident for the
+  // process lifetime (localize() resets its per-call state).
+  cache.bbs = std::make_unique<cpu::BBS3D>();
+  cache.bbs->set_num_threads(std::max(1, o.threads));
+  cache.bbs_assets_loaded = false;
+  if (!o.assets_dir.empty() && fs::is_directory(o.assets_dir)) {
+    cache.bbs_assets_loaded = cache.bbs->set_voxelmaps_coords(o.assets_dir);
+  }
+  if (!cache.bbs_assets_loaded) {
+    cache.bbs->set_tar_points(cache.map_points, o.bbs_min_level_res, o.bbs_max_level);
+    cache.bbs->set_trans_search_range(cache.map_points);
+  }
+  cache.key = key;
+  return false;
+}
+
+QueryOutcome run_query(const Options& o, MapCache& cache, bool cache_reused) {
+  QueryOutcome outcome;
+
+  const auto scan_cloud = downsample(load_cloud(o.scan), o.scan_leaf);
+  const auto scan_points = to_eigen(*scan_cloud);
+  if (scan_points.size() < 300) throw std::runtime_error("query scan too sparse after downsample");
+
+  cache.bbs->set_src_points(scan_points);
+  const double rp = o.roll_pitch_range_deg * M_PI / 180.0;
+  cache.bbs->set_angular_search_range(Eigen::Vector3d(-rp, -rp, -M_PI), Eigen::Vector3d(rp, rp, M_PI));
+  cache.bbs->set_score_threshold_percentage(o.bbs_score_threshold);
+  if (o.timeout_sec > 0.0) {
+    cache.bbs->enable_timeout();
+    cache.bbs->set_timeout_duration_in_msec(static_cast<int>(o.timeout_sec * 1000.0));
+  }
+  cache.bbs->localize();
+
+  if (!cache.bbs->has_localized()) {
+    outcome.json = agt_relocalization::failure_json(
+      cache.bbs->has_timed_out() ? "3D-BBS timed out" : "3D-BBS found no valid pose");
+    outcome.code = 3;
+    return outcome;
+  }
+  const Eigen::Matrix4d coarse_m = cache.bbs->get_global_pose();
+  Eigen::Isometry3d coarse(coarse_m);
+  const double coarse_score = std::clamp(cache.bbs->get_best_score_percentage(), 0.0, 1.0);
+
+  // Stage 2: precise GICP refinement against only the BBS-hit neighborhood. This bounds
+  // preprocessing/KdTree cost on large maps. If the crop is unexpectedly sparse, use
+  // the complete downsampled map rather than converting a data problem into a hard fail.
+  auto local_map_points = crop_local_map(
+    cache.map_points, coarse.translation(), o.local_map_radius_xy, o.local_map_half_height);
+  const bool used_full_map_for_gicp = local_map_points.size() < o.min_local_map_points;
+  const auto& gicp_target = used_full_map_for_gicp ? cache.map_points : local_map_points;
+
+  small_gicp::RegistrationSetting setting;
+  setting.num_threads = std::max(1, o.threads);
+  setting.downsampling_resolution = std::min(o.map_leaf, o.scan_leaf);
+  setting.max_correspondence_distance = o.gicp_max_corr;
+  auto result = small_gicp::align(gicp_target, scan_points, coarse, setting);
+  if (!result.converged || result.num_inliers == 0) {
+    outcome.json = agt_relocalization::failure_json("small_gicp did not converge");
+    outcome.code = 4;
+    return outcome;
+  }
+
+  const auto& T = result.T_target_source;
+  const Eigen::Quaterniond q(T.rotation());
+  const Eigen::Quaterniond coarse_q(coarse.rotation());
+  const double overlap = std::clamp(
+    static_cast<double>(result.num_inliers) / static_cast<double>(scan_points.size()), 0.0, 1.0);
+  const double fitness = result.error / static_cast<double>(std::max<std::size_t>(1, result.num_inliers));
+  const double score = std::clamp(0.60 * coarse_score + 0.40 * overlap, 0.0, 1.0);
+
+  std::ostringstream out;
+  out << "{\"success\":true"
+      << ",\"x\":" << T.translation().x()
+      << ",\"y\":" << T.translation().y()
+      << ",\"z\":" << T.translation().z()
+      << ",\"qx\":" << q.x() << ",\"qy\":" << q.y()
+      << ",\"qz\":" << q.z() << ",\"qw\":" << q.w()
+      << ",\"coarse_x\":" << coarse.translation().x()
+      << ",\"coarse_y\":" << coarse.translation().y()
+      << ",\"coarse_z\":" << coarse.translation().z()
+      << ",\"coarse_qx\":" << coarse_q.x()
+      << ",\"coarse_qy\":" << coarse_q.y()
+      << ",\"coarse_qz\":" << coarse_q.z()
+      << ",\"coarse_qw\":" << coarse_q.w()
+      << ",\"score\":" << score
+      << ",\"fitness\":" << fitness
+      << ",\"overlap\":" << overlap
+      << ",\"bbs_score\":" << coarse_score
+      << ",\"bbs_elapsed_ms\":" << cache.bbs->get_elapsed_time()
+      << ",\"bbs_assets_loaded\":" << (cache.bbs_assets_loaded ? "true" : "false")
+      << ",\"gicp_target_points\":" << gicp_target.size()
+      << ",\"gicp_full_map_fallback\":" << (used_full_map_for_gicp ? "true" : "false")
+      << ",\"map_cache_reused\":" << (cache_reused ? "true" : "false")
+      << "}";
+  outcome.json = out.str();
+  outcome.code = 0;
+  outcome.success = true;
+  return outcome;
+}
+
+// Diagnostic mode is intentionally BBS-only and one-shot. It must not invoke
+// GICP or change the production recovery path, and the persistent server
+// rejects it to keep cached search ranges deterministic.
+int run_diagnostic(const Options& o) {
+  std::string map_for_runtime = o.map;
+  if (!o.assets_dir.empty()) {
+    const fs::path candidate = fs::path(o.assets_dir) / "global_map_downsampled.pcd";
+    if (fs::is_regular_file(candidate)) map_for_runtime = candidate.string();
+  }
+  const auto map_raw = load_cloud(map_for_runtime);
+  const auto map_cloud = (map_for_runtime == o.map) ? downsample(map_raw, o.map_leaf) : map_raw;
+  const auto scan_cloud = downsample(load_cloud(o.scan), o.scan_leaf);
+  const auto map_points = to_eigen(*map_cloud);
+  const auto scan_points = to_eigen(*scan_cloud);
+  if (scan_points.size() < 300) throw std::runtime_error("query scan too sparse after downsample");
+
+  cpu::BBS3D bbs;
+  bbs.set_num_threads(std::max(1, o.threads));
+  bool loaded_bbs_assets = false;
+  if (!o.assets_dir.empty() && fs::is_directory(o.assets_dir)) {
+    loaded_bbs_assets = bbs.set_voxelmaps_coords(o.assets_dir);
+  }
+  if (!loaded_bbs_assets) {
+    bbs.set_tar_points(map_points, o.bbs_min_level_res, o.bbs_max_level);
+    bbs.set_trans_search_range(map_points);
+  }
+  if (o.diagnostic && o.xy_range > 0.0) {
+    Eigen::Vector3d map_min = map_points.front();
+    Eigen::Vector3d map_max = map_points.front();
+    for (const auto& p : map_points) {
+      map_min = map_min.cwiseMin(p);
+      map_max = map_max.cwiseMax(p);
+    }
+    const Eigen::Vector3d center = (map_min + map_max) * 0.5;
+    bbs.set_trans_search_range(
+      Eigen::Vector3d(center.x() - o.xy_range, center.y() - o.xy_range, map_min.z()),
+      Eigen::Vector3d(center.x() + o.xy_range, center.y() + o.xy_range, map_max.z()));
+  }
+  bbs.set_src_points(scan_points);
+  const double rp = o.roll_pitch_range_deg * M_PI / 180.0;
+  const double yaw = (o.diagnostic && o.yaw_range_deg > 0.0) ?
+    o.yaw_range_deg * M_PI / 180.0 : M_PI;
+  bbs.set_angular_search_range(Eigen::Vector3d(-rp, -rp, -yaw), Eigen::Vector3d(rp, rp, yaw));
+  bbs.set_score_threshold_percentage(o.bbs_score_threshold);
+  if (o.timeout_sec > 0.0) {
+    bbs.enable_timeout();
+    bbs.set_timeout_duration_in_msec(static_cast<int>(o.timeout_sec * 1000.0));
+  }
+  bbs.localize();
+
   const auto range = bbs.get_trans_search_range();
   const auto angular = bbs.get_angular_search_range();
   const double top_res = o.bbs_min_level_res * std::pow(2.0, o.bbs_max_level);
+  std::string reason = "none";
+  if (bbs.has_timed_out()) reason = "bbs_timeout";
+  else if (!bbs.has_localized()) reason = "no_valid_pose_before_timeout";
+  const bool localized = bbs.has_localized();
+
   std::cout << "{\"diagnostic\":true"
             << ",\"voxel_resolution\":" << o.bbs_min_level_res
             << ",\"top_voxel_resolution\":" << top_res
@@ -184,7 +394,64 @@ void emit_diagnostic(
   else std::cout << "null";
   std::cout
             << ",\"localized\":" << (localized ? "true" : "false")
-            << ",\"timeout_reason\":\"" << timeout_reason << "\"}" << std::endl;
+            << ",\"loaded_bbs_assets\":" << (loaded_bbs_assets ? "true" : "false")
+            << ",\"timeout_reason\":\"" << reason << "\"}" << std::endl;
+  return localized ? 0 : 3;
+}
+
+void apply_request(const agt_relocalization::ServeRequest& req, Options& o) {
+  o.map = req.get_string("map", o.map);
+  o.scan = req.get_string("scan", o.scan);
+  o.assets_dir = req.get_string("assets_dir", o.assets_dir);
+  o.timeout_sec = req.get_double("timeout_sec", o.timeout_sec);
+  o.map_leaf = req.get_double("map_leaf", o.map_leaf);
+  o.scan_leaf = req.get_double("scan_leaf", o.scan_leaf);
+  o.bbs_min_level_res = req.get_double("bbs_min_level_res", o.bbs_min_level_res);
+  o.bbs_max_level = req.get_int("bbs_max_level", o.bbs_max_level);
+  o.bbs_score_threshold = req.get_double("bbs_score_threshold", o.bbs_score_threshold);
+  o.roll_pitch_range_deg = req.get_double("roll_pitch_range_deg", o.roll_pitch_range_deg);
+  o.gicp_max_corr = req.get_double("gicp_max_corr", o.gicp_max_corr);
+  o.local_map_radius_xy = req.get_double("local_map_radius_xy", o.local_map_radius_xy);
+  o.local_map_half_height = req.get_double("local_map_half_height", o.local_map_half_height);
+  o.min_local_map_points = req.get_size("min_local_map_points", o.min_local_map_points);
+  o.threads = req.get_int("threads", o.threads);
+  o.diagnostic = req.get_bool("diagnostic", o.diagnostic);
+  o.xy_range = req.get_double("xy_range", o.xy_range);
+  o.yaw_range_deg = req.get_double("yaw_range_deg", o.yaw_range_deg);
+}
+
+int serve_loop(const Options& defaults) {
+  MapCache cache;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    QueryOutcome outcome;
+    try {
+      const auto req = agt_relocalization::parse_flat_json(line);
+      if (req.has("op") && req.get_string("op") != "localize") {
+        outcome.json = agt_relocalization::failure_json("unsupported op");
+        outcome.code = 2;
+      } else {
+        Options o = defaults;
+        apply_request(req, o);
+        if (o.diagnostic) {
+          throw std::runtime_error(
+            "diagnostic mode is one-shot only; restart without --serve");
+        }
+        if (o.map.empty() || o.scan.empty()) {
+          throw std::runtime_error("serve request requires map and scan");
+        }
+        const bool reused = prepare_cache(o, cache);
+        outcome = run_query(o, cache, reused);
+      }
+    } catch (const std::exception& e) {
+      outcome.json = agt_relocalization::failure_json(e.what());
+      outcome.code = 1;
+      outcome.success = false;
+    }
+    std::cout << outcome.json << std::endl;
+  }
+  return 0;
 }
 
 }  // namespace
@@ -196,125 +463,20 @@ int main(int argc, char** argv) {
       usage();
       return 2;
     }
-
-    // Prefer the offline downsampled map when available. The original PCD remains a
-    // fallback so early field bringup is not blocked on asset generation.
-    std::string map_for_runtime = o.map;
-    if (!o.assets_dir.empty()) {
-      const fs::path candidate = fs::path(o.assets_dir) / "global_map_downsampled.pcd";
-      if (fs::is_regular_file(candidate)) map_for_runtime = candidate.string();
+    if (o.serve) {
+      return serve_loop(o);
     }
-    const auto map_raw = load_cloud(map_for_runtime);
-    const auto map_cloud = (map_for_runtime == o.map) ? downsample(map_raw, o.map_leaf) : map_raw;
-    const auto scan_cloud = downsample(load_cloud(o.scan), o.scan_leaf);
-    const auto map_points = to_eigen(*map_cloud);
-    const auto scan_points = to_eigen(*scan_cloud);
-    if (scan_points.size() < 300) throw std::runtime_error("query scan too sparse after downsample");
-
-    // Stage 1: true no-initial-pose global coarse search. The orchestrator first removes
-    // MID360 installation tilt using the URDF/static TF. Prefer a prebuilt hierarchical
-    // voxel map, otherwise build it from the PCD for compatibility with first bringup.
-    cpu::BBS3D bbs;
-    bbs.set_num_threads(std::max(1, o.threads));
-    bool loaded_bbs_assets = false;
-    if (!o.assets_dir.empty() && fs::is_directory(o.assets_dir)) {
-      loaded_bbs_assets = bbs.set_voxelmaps_coords(o.assets_dir);
-    }
-    if (!loaded_bbs_assets) {
-      bbs.set_tar_points(map_points, o.bbs_min_level_res, o.bbs_max_level);
-      bbs.set_trans_search_range(map_points);
-    }
-    if (o.diagnostic && o.xy_range > 0.0) {
-      Eigen::Vector3d map_min = map_points.front();
-      Eigen::Vector3d map_max = map_points.front();
-      for (const auto& p : map_points) {
-        map_min = map_min.cwiseMin(p);
-        map_max = map_max.cwiseMax(p);
-      }
-      const Eigen::Vector3d center = (map_min + map_max) * 0.5;
-      bbs.set_trans_search_range(
-        Eigen::Vector3d(center.x() - o.xy_range, center.y() - o.xy_range, map_min.z()),
-        Eigen::Vector3d(center.x() + o.xy_range, center.y() + o.xy_range, map_max.z()));
-    }
-    bbs.set_src_points(scan_points);
-    const double rp = o.roll_pitch_range_deg * M_PI / 180.0;
-    const double yaw = (o.diagnostic && o.yaw_range_deg > 0.0) ?
-      o.yaw_range_deg * M_PI / 180.0 : M_PI;
-    bbs.set_angular_search_range(Eigen::Vector3d(-rp, -rp, -yaw), Eigen::Vector3d(rp, rp, yaw));
-    bbs.set_score_threshold_percentage(o.bbs_score_threshold);
-    if (o.timeout_sec > 0.0) {
-      bbs.enable_timeout();
-      bbs.set_timeout_duration_in_msec(static_cast<int>(o.timeout_sec * 1000.0));
-    }
-    bbs.localize();
     if (o.diagnostic) {
-      std::string reason = "none";
-      if (bbs.has_timed_out()) reason = "bbs_timeout";
-      else if (!bbs.has_localized()) reason = "no_valid_pose_before_timeout";
-      emit_diagnostic(o, map_points, scan_points, bbs, bbs.has_localized(), reason);
-      // Diagnostic mode is intentionally BBS-only. It must not invoke GICP or
-      // change the production recovery path.
-      return bbs.has_localized() ? 0 : 3;
-    }
-    if (!bbs.has_localized()) {
-      emit_failure(bbs.has_timed_out() ? "3D-BBS timed out" : "3D-BBS found no valid pose");
-      return 3;
-    }
-    const Eigen::Matrix4d coarse_m = bbs.get_global_pose();
-    Eigen::Isometry3d coarse(coarse_m);
-    const double coarse_score = std::clamp(bbs.get_best_score_percentage(), 0.0, 1.0);
-
-    // Stage 2: precise GICP refinement against only the BBS-hit neighborhood. This bounds
-    // preprocessing/KdTree cost on large maps. If the crop is unexpectedly sparse, use
-    // the complete downsampled map rather than converting a data problem into a hard fail.
-    auto local_map_points = crop_local_map(
-      map_points, coarse.translation(), o.local_map_radius_xy, o.local_map_half_height);
-    const bool used_full_map_for_gicp = local_map_points.size() < o.min_local_map_points;
-    const auto& gicp_target = used_full_map_for_gicp ? map_points : local_map_points;
-
-    small_gicp::RegistrationSetting setting;
-    setting.num_threads = std::max(1, o.threads);
-    setting.downsampling_resolution = std::min(o.map_leaf, o.scan_leaf);
-    setting.max_correspondence_distance = o.gicp_max_corr;
-    auto result = small_gicp::align(gicp_target, scan_points, coarse, setting);
-    if (!result.converged || result.num_inliers == 0) {
-      emit_failure("small_gicp did not converge");
-      return 4;
+      return run_diagnostic(o);
     }
 
-    const auto& T = result.T_target_source;
-    const Eigen::Quaterniond q(T.rotation());
-    const Eigen::Quaterniond coarse_q(coarse.rotation());
-    const double overlap = std::clamp(
-      static_cast<double>(result.num_inliers) / static_cast<double>(scan_points.size()), 0.0, 1.0);
-    const double fitness = result.error / static_cast<double>(std::max<std::size_t>(1, result.num_inliers));
-    const double score = std::clamp(0.60 * coarse_score + 0.40 * overlap, 0.0, 1.0);
-
-    std::cout << "{\"success\":true"
-              << ",\"x\":" << T.translation().x()
-              << ",\"y\":" << T.translation().y()
-              << ",\"z\":" << T.translation().z()
-              << ",\"qx\":" << q.x() << ",\"qy\":" << q.y()
-              << ",\"qz\":" << q.z() << ",\"qw\":" << q.w()
-              << ",\"coarse_x\":" << coarse.translation().x()
-              << ",\"coarse_y\":" << coarse.translation().y()
-              << ",\"coarse_z\":" << coarse.translation().z()
-              << ",\"coarse_qx\":" << coarse_q.x()
-              << ",\"coarse_qy\":" << coarse_q.y()
-              << ",\"coarse_qz\":" << coarse_q.z()
-              << ",\"coarse_qw\":" << coarse_q.w()
-              << ",\"score\":" << score
-              << ",\"fitness\":" << fitness
-              << ",\"overlap\":" << overlap
-              << ",\"bbs_score\":" << coarse_score
-              << ",\"bbs_elapsed_ms\":" << bbs.get_elapsed_time()
-              << ",\"bbs_assets_loaded\":" << (loaded_bbs_assets ? "true" : "false")
-              << ",\"gicp_target_points\":" << gicp_target.size()
-              << ",\"gicp_full_map_fallback\":" << (used_full_map_for_gicp ? "true" : "false")
-              << "}" << std::endl;
-    return 0;
+    MapCache cache;
+    const bool reused = prepare_cache(o, cache);
+    const auto outcome = run_query(o, cache, reused);
+    std::cout << outcome.json << std::endl;
+    return outcome.code;
   } catch (const std::exception& e) {
-    emit_failure(e.what());
+    std::cout << agt_relocalization::failure_json(e.what()) << std::endl;
     return 1;
   }
 }

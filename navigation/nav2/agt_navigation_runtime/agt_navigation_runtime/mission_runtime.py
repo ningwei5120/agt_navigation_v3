@@ -21,7 +21,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from agt_robot_interfaces.action import ExecuteInspectionMission
-from agt_robot_interfaces.msg import MissionStatus
+from agt_robot_interfaces.msg import LocalizationStatus, MissionStatus
 from camera_gimbal_interfaces.action import AcquireView
 
 from .mission_schema import load_mission
@@ -83,6 +83,14 @@ class MissionRuntime(Node):
             'stationary_hold_sec': 0.8,
             'stationary_timeout_sec': 8.0,
             'odom_freshness_sec': 0.5,
+            # Localization recovery loop: when the manager leaves LOCALIZED the
+            # mission cancels its Nav2 goal, holds position and resumes the same
+            # point after the global correction returns.
+            'localization_status_topic': '/agt/localization/status',
+            'localization_status_stale_sec': 1.0,
+            'localization_hold_grace_sec': 1.0,
+            'localization_hold_timeout_sec': 30.0,
+            'localization_resume_limit': 3,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -99,6 +107,10 @@ class MissionRuntime(Node):
         self.latest_pose_linear_mps = None
         self.latest_pose_angular_rps = None
         self.latest_pose_motion_rx_ns = 0
+        self._loc_state = None
+        self._loc_rx_ns = 0
+        self._loc_odom_fresh = False
+        self._loc_correction_valid = False
         self.pending_hmi_mission = ''
         self.paused = False
         self.cancel_requested = False
@@ -120,6 +132,12 @@ class MissionRuntime(Node):
         self.create_subscription(String, self.get_parameter('hmi_task_request_topic').value, self.on_hmi_task_request, 10)
         self.create_subscription(NavSatFix, self.get_parameter('navsat_topic').value, self.on_navsat, 20)
         self.create_subscription(Odometry, self.get_parameter('local_odom_topic').value, self.on_local_odom, 50)
+        self.create_subscription(
+            LocalizationStatus,
+            self.get_parameter('localization_status_topic').value,
+            self.on_localization_status,
+            20,
+        )
         self.create_service(Trigger, '/agt/task/start', self.on_hmi_start)
         self.create_service(Trigger, '/agt/task/pause', self.on_hmi_pause)
         self.create_service(Trigger, '/agt/task/cancel', self.on_hmi_cancel)
@@ -194,6 +212,46 @@ class MissionRuntime(Node):
         self.previous_motion_odom = msg
         self.latest_local_odom = msg
         self.latest_local_odom_rx_ns = now_ns
+
+    def on_localization_status(self, msg):
+        self._loc_state = int(msg.state)
+        self._loc_odom_fresh = bool(msg.local_odom_fresh)
+        self._loc_correction_valid = bool(msg.global_correction_valid)
+        self._loc_rx_ns = self.get_clock().now().nanoseconds
+
+    def localization_gate_ok(self):
+        now_ns = self.get_clock().now().nanoseconds
+        if self._loc_rx_ns <= 0:
+            return False
+        if (now_ns - self._loc_rx_ns) / 1e9 > float(
+                self.get_parameter('localization_status_stale_sec').value):
+            return False
+        return (
+            self._loc_state == LocalizationStatus.STATE_LOCALIZED
+            and self._loc_odom_fresh
+            and self._loc_correction_valid
+        )
+
+    async def wait_for_localization(self, goal_handle, mission, point, index):
+        """Hold in place until the localization manager is safely LOCALIZED.
+
+        The cmd_vel guard already fails closed on its own; this wait exists so
+        the mission stops *intending* to move, reports the hold to operators
+        and resumes the same waypoint after the global correction returns.
+        """
+        wait_start_ns = self.get_clock().now().nanoseconds
+        timeout_sec = float(self.get_parameter('localization_hold_timeout_sec').value)
+        while rclpy.ok() and not self.cancel_requested:
+            if self.localization_gate_ok():
+                return True
+            if (self.get_clock().now().nanoseconds - wait_start_ns) / 1e9 > timeout_sec:
+                return False
+            self.publish_status(
+                MissionStatus.PAUSED, mission.mission_id, point.id, index,
+                len(mission.points),
+                'localization hold: waiting for LOCALIZED', goal_handle=goal_handle)
+            await asyncio.sleep(0.2)
+        return False
 
     def publish_status(self, state, mission_id='', point_id='', index=0, count=0,
                        detail='', error_code=0, goal_handle=None):
@@ -301,15 +359,58 @@ class MissionRuntime(Node):
                 if self.cancel_requested or goal_handle.is_cancel_requested:
                     return self.finish_canceled(goal_handle, result, mission.mission_id, completed)
 
+                if not await self.wait_for_localization(goal_handle, mission, point, index):
+                    if self.cancel_requested or goal_handle.is_cancel_requested:
+                        return self.finish_canceled(goal_handle, result, mission.mission_id, completed)
+                    goal_handle.abort()
+                    result.success, result.mission_id = False, mission.mission_id
+                    result.completed_points, result.error_code, result.message = (
+                        completed, 1200,
+                        'localization hold timed out before navigation')
+                    return result
+
                 self.publish_status(MissionStatus.NAVIGATING, mission.mission_id, point.id, index,
                                     len(mission.points), 'sending Nav2 goal', goal_handle=goal_handle)
-                nav_ok, nav_error = await self.navigate(point)
+                nav_ok, nav_error, localization_lost = await self.navigate(goal_handle, point)
+                resume_limit = max(0, int(self.get_parameter('localization_resume_limit').value))
+                resumes = 0
+                if localization_lost and not (self.cancel_requested or goal_handle.is_cancel_requested):
+                    self.publish_status(MissionStatus.PAUSED, mission.mission_id, point.id, index,
+                                        len(mission.points),
+                                        'nav goal cancelled by localization hold', goal_handle=goal_handle)
+                while (localization_lost and resumes < resume_limit and rclpy.ok()
+                       and not self.cancel_requested and not goal_handle.is_cancel_requested):
+                    if not await self.wait_for_localization(goal_handle, mission, point, index):
+                        break
+                    resumes += 1
+                    self.publish_status(MissionStatus.NAVIGATING, mission.mission_id, point.id, index,
+                                        len(mission.points),
+                                        f'resuming after localization recovery ({resumes}/{resume_limit})',
+                                        goal_handle=goal_handle)
+                    nav_ok, nav_error, localization_lost = await self.navigate(goal_handle, point)
                 if self.cancel_requested or goal_handle.is_cancel_requested:
                     return self.finish_canceled(goal_handle, result, mission.mission_id, completed)
+                if localization_lost:
+                    goal_handle.abort()
+                    result.success, result.mission_id = False, mission.mission_id
+                    result.completed_points, result.error_code, result.message = (
+                        completed, 1200,
+                        'localization lost during navigation and did not recover within the hold window')
+                    return result
                 if not nav_ok:
                     goal_handle.abort()
                     result.success, result.mission_id = False, mission.mission_id
                     result.completed_points, result.error_code, result.message = completed, 1000, nav_error
+                    return result
+
+                if not await self.wait_for_localization(goal_handle, mission, point, index):
+                    if self.cancel_requested or goal_handle.is_cancel_requested:
+                        return self.finish_canceled(goal_handle, result, mission.mission_id, completed)
+                    goal_handle.abort()
+                    result.success, result.mission_id = False, mission.mission_id
+                    result.completed_points, result.error_code, result.message = (
+                        completed, 1200,
+                        'localization hold timed out before camera capture')
                     return result
 
                 self.publish_status(MissionStatus.STABILIZING, mission.mission_id, point.id, index,
@@ -368,10 +469,10 @@ class MissionRuntime(Node):
         result.completed_points, result.error_code, result.message = completed, 400, 'mission canceled'
         return result
 
-    async def navigate(self, point):
+    async def navigate(self, goal_handle, point):
         timeout = float(self.get_parameter('nav_server_timeout_sec').value)
         if not self.nav_client.wait_for_server(timeout_sec=timeout):
-            return False, 'Nav2 NavigateToPose action unavailable'
+            return False, 'Nav2 NavigateToPose action unavailable', False
         pose = PoseStamped()
         pose.header.stamp, pose.header.frame_id = self.get_clock().now().to_msg(), point.frame_id
         pose.pose.position.x, pose.pose.position.y = point.x, point.y
@@ -383,11 +484,39 @@ class MissionRuntime(Node):
         self.active_nav_goal = await self.nav_client.send_goal_async(goal)
         if not self.active_nav_goal.accepted:
             self.active_nav_goal = None
-            return False, 'Nav2 goal rejected'
-        wrapped = await self.active_nav_goal.get_result_async()
+            return False, 'Nav2 goal rejected', False
+
+        result_future = self.active_nav_goal.get_result_async()
+        done = {'flag': False}
+
+        def _mark_done(_future):
+            done['flag'] = True
+
+        result_future.add_done_callback(_mark_done)
+        grace = float(self.get_parameter('localization_hold_grace_sec').value)
+        unhealthy_since_ns = None
+        while not done['flag']:
+            await asyncio.sleep(0.2)
+            if self.cancel_requested or goal_handle.is_cancel_requested:
+                self.active_nav_goal.cancel_goal_async()
+                break
+            if self.localization_gate_ok():
+                unhealthy_since_ns = None
+                continue
+            now_ns = self.get_clock().now().nanoseconds
+            if unhealthy_since_ns is None:
+                unhealthy_since_ns = now_ns
+            elif (now_ns - unhealthy_since_ns) / 1e9 >= grace:
+                self.get_logger().warning(
+                    'localization left LOCALIZED during navigation; cancelling Nav2 goal')
+                self.active_nav_goal.cancel_goal_async()
+                self.active_nav_goal = None
+                return False, 'localization lost during navigation', True
+
+        wrapped = await result_future
         self.active_nav_goal = None
         ok = wrapped.status == GoalStatus.STATUS_SUCCEEDED
-        return ok, f'Nav2 finished with status={wrapped.status}'
+        return ok, f'Nav2 finished with status={wrapped.status}', False
 
     async def capture(self, view):
         timeout = float(self.get_parameter('camera_server_timeout_sec').value)

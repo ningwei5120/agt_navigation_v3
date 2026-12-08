@@ -1,10 +1,11 @@
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,6 +21,7 @@
 #include <small_gicp/registration/registration_helper.hpp>
 
 #include <agt_global_relocalization_native/polar_context.hpp>
+#include <agt_global_relocalization_native/serve_request.hpp>
 
 namespace fs = std::filesystem;
 
@@ -45,6 +47,7 @@ struct Options {
   double local_map_half_height{8.0};
   std::size_t min_local_map_points{800};
   int threads{8};
+  bool serve{false};
   // Formal PGO pose and cloud contract.  base_link is accepted only as an
   // explicit compatibility selection by the wrapper/CLI.
   std::string bbs_query_frame_mode{"mapping_body"};
@@ -72,6 +75,26 @@ struct CoarseResult {
   double elapsed_ms{0.0};
 };
 
+// Resident native state for the persistent (--serve) backend. Loading the
+// global map, the Polar Context database and the BBS voxel hierarchy is the
+// dominant first-request cost; snapshotting is keyed on source file stamps so
+// a Map Package swap invalidates the cache without a process restart.
+struct MapCache {
+  std::string key;
+  pcl::PointCloud<pcl::PointXYZ>::Ptr map_cloud;
+  std::vector<Eigen::Vector3d> map_points;
+  agt_relocalization::PolarContextParams descriptor_params;
+  std::vector<agt_relocalization::PolarContextEntry> db_entries;
+  std::unique_ptr<cpu::BBS3D> bbs;
+  bool bbs_assets_loaded{false};
+};
+
+struct QueryOutcome {
+  std::string json;
+  int code{0};
+  bool success{false};
+};
+
 void usage() {
   std::cerr
     << "Usage: candidate_bbs_gicp_localizer --map MAP.pcd --scan SCAN.pcd"
@@ -79,6 +102,7 @@ void usage() {
     << " [--candidate-xy-radius 4] [--candidate-yaw-range-deg 0]"
     << " [--bbs-query-frame-mode mapping_body|base_link]"
     << " [--base-from-body-tx ... --base-from-body-qw ...]"
+    << " [--serve]"
     << std::endl;
 }
 
@@ -116,7 +140,12 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--base-from-body-qz") o.base_from_body_q.z() = std::stod(next());
     else if (a == "--base-from-body-qw") o.base_from_body_q.w() = std::stod(next());
     else if (a == "--threads") o.threads = std::stoi(next());
+    else if (a == "--serve") o.serve = true;
     else throw std::runtime_error("unknown argument: " + a);
+  }
+  if (o.serve) {
+    // Serve mode receives per-request paths; only the mode flags are fixed.
+    return true;
   }
   return !o.map.empty() && !o.scan.empty() && !o.assets_dir.empty();
 }
@@ -183,10 +212,6 @@ std::vector<Eigen::Vector3d> crop_local_map(
   return out;
 }
 
-void emit_failure(const std::string& message) {
-  std::cout << "{\"success\":false,\"message\":\"" << message << "\"}" << std::endl;
-}
-
 std::vector<RankedCandidate> rank_candidates(
     const agt_relocalization::PolarContext& query,
     const std::vector<agt_relocalization::PolarContextEntry>& entries,
@@ -229,6 +254,355 @@ std::vector<RankedCandidate> rank_candidates(
   return ranked;
 }
 
+std::string file_stamp(const fs::path& path) {
+  std::error_code ec_size;
+  std::error_code ec_time;
+  const auto size = fs::file_size(path, ec_size);
+  const auto time = fs::last_write_time(path, ec_time);
+  if (ec_size || ec_time) return "missing";
+  return std::to_string(static_cast<long long>(size)) + "@" +
+    std::to_string(static_cast<long long>(time.time_since_epoch().count()));
+}
+
+std::string make_cache_key(const Options& o) {
+  std::string key = o.map + "|" + o.assets_dir + "|leaf=" +
+    std::to_string(o.map_leaf);
+  key += "|map=" + file_stamp(o.map);
+  if (!o.assets_dir.empty()) {
+    const fs::path assets(o.assets_dir);
+    key += "|ds=" + file_stamp(assets / "global_map_downsampled.pcd");
+    key += "|db=" + file_stamp(assets / "polar_context.db");
+    key += "|voxel=" + file_stamp(assets / "voxelmaps_coords" / "voxel_params.txt");
+  }
+  return key;
+}
+
+bool prepare_cache(const Options& o, MapCache& cache) {
+  const fs::path assets(o.assets_dir);
+  const fs::path db_path = assets / "polar_context.db";
+  if (!fs::is_regular_file(db_path)) {
+    throw std::runtime_error(
+      "polar_context.db missing; run build_relocalization_candidates for this map package");
+  }
+
+  const std::string key = make_cache_key(o);
+  if (cache.key == key && cache.bbs) {
+    return true;
+  }
+
+  cache.descriptor_params = agt_relocalization::PolarContextParams{};
+  cache.db_entries =
+    agt_relocalization::load_polar_context_db(db_path.string(), cache.descriptor_params);
+
+  std::string map_for_runtime = o.map;
+  const fs::path ds_map = assets / "global_map_downsampled.pcd";
+  if (fs::is_regular_file(ds_map)) map_for_runtime = ds_map.string();
+
+  const auto map_raw = load_cloud(map_for_runtime);
+  cache.map_cloud =
+    (map_for_runtime == o.map) ? downsample(map_raw, o.map_leaf) : map_raw;
+  cache.map_points = to_eigen(*cache.map_cloud);
+
+  cache.bbs = std::make_unique<cpu::BBS3D>();
+  cache.bbs->set_num_threads(std::max(1, o.threads));
+  // Candidate mode is deliberately asset-backed. Building a whole-map
+  // hierarchy online reintroduces the startup latency this path removes.
+  cache.bbs_assets_loaded = cache.bbs->set_voxelmaps_coords(o.assets_dir);
+  if (!cache.bbs_assets_loaded) {
+    throw std::runtime_error("failed to load BBS voxel assets");
+  }
+  cache.key = key;
+  return false;
+}
+
+QueryOutcome run_query(const Options& o, MapCache& cache, bool cache_reused) {
+  QueryOutcome outcome;
+
+  if (o.candidate_top_k <= 0 || o.descriptor_prefilter <= 0 ||
+      o.candidate_xy_radius <= 0.0 || o.candidate_z_radius <= 0.0) {
+    throw std::runtime_error("invalid candidate-search settings");
+  }
+  if (o.bbs_query_frame_mode != "base_link" &&
+      o.bbs_query_frame_mode != "mapping_body") {
+    throw std::runtime_error(
+      "--bbs-query-frame-mode must be base_link or mapping_body");
+  }
+  if (o.bbs_query_frame_mode == "base_link") {
+    std::cerr << "WARN: --bbs-query-frame-mode=base_link is deprecated for "
+              << "formal PGO body-cloud map packages; use mapping_body\n";
+    if (!o.base_from_body_t.allFinite() ||
+        !o.base_from_body_q.coeffs().allFinite() ||
+        o.base_from_body_q.norm() <= 1e-12) {
+      throw std::runtime_error(
+        "base_link compatibility mode requires explicit --base-from-body-* "
+        "arguments from the current mount calibration");
+    }
+  }
+
+  // Work on a per-query copy so the cached mapping_body entries stay pristine.
+  std::vector<agt_relocalization::PolarContextEntry> db_entries = cache.db_entries;
+  if (o.bbs_query_frame_mode == "base_link") {
+    // Compatibility path: convert formal T_map_body candidates exactly once
+    // because the source query cloud is in base_link.
+    Eigen::Isometry3d T_base_body = Eigen::Isometry3d::Identity();
+    const Eigen::Quaterniond q_base_body = o.base_from_body_q.normalized();
+    T_base_body.linear() = q_base_body.toRotationMatrix();
+    T_base_body.translation() = o.base_from_body_t;
+    const Eigen::Isometry3d T_body_base = T_base_body.inverse();
+    for (auto& entry : db_entries) {
+      Eigen::Isometry3d T_map_body = Eigen::Isometry3d::Identity();
+      T_map_body.linear() = entry.orientation.normalized().toRotationMatrix();
+      T_map_body.translation() = entry.translation;
+      const Eigen::Isometry3d T_map_base = T_map_body * T_body_base;
+      entry.translation = T_map_base.translation();
+      entry.orientation = Eigen::Quaterniond(T_map_base.rotation()).normalized();
+    }
+  }
+
+  const auto scan_cloud = downsample(load_cloud(o.scan), o.scan_leaf);
+  const auto scan_points = to_eigen(*scan_cloud);
+  if (scan_points.size() < 300) {
+    throw std::runtime_error("query scan too sparse after downsample");
+  }
+
+  const auto query_descriptor =
+    agt_relocalization::make_polar_context(scan_points, cache.descriptor_params);
+  auto candidates = rank_candidates(
+    query_descriptor, db_entries, cache.descriptor_params, o.descriptor_prefilter);
+  if (candidates.empty()) {
+    throw std::runtime_error("descriptor retrieval returned no candidates");
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  CoarseResult best;
+  const int try_count =
+    std::min<int>(o.candidate_top_k, static_cast<int>(candidates.size()));
+
+  for (int i = 0; i < try_count; ++i) {
+    const auto now = std::chrono::steady_clock::now();
+    const double used_sec =
+      std::chrono::duration<double>(now - started).count();
+    const double remaining = o.timeout_sec - used_sec;
+    if (remaining <= 0.15) break;
+
+    const auto& c = candidates[static_cast<std::size_t>(i)];
+
+    // Polar-context retrieval already provides the dominant yaw hypothesis.
+    // Pre-rotate the query by that yaw and let 3D-BBS search only the residual
+    // rotation around identity. This is both faster and avoids an upstream
+    // 3D-BBS hierarchy edge case where a narrow, non-zero absolute angular
+    // interval can be represented as zero rotation at the coarsest levels and
+    // then be pruned before the true residual is introduced.
+    const double candidate_yaw =
+      agt_relocalization::yaw_from_quaternion(c.entry.orientation);
+    const Eigen::Matrix3d yaw_neutral_tilt =
+      Eigen::AngleAxisd(-candidate_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      c.entry.orientation.normalized().toRotationMatrix();
+    const Eigen::Matrix3d seed_rotation =
+      Eigen::AngleAxisd(c.yaw_estimate, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      yaw_neutral_tilt;
+    std::vector<Eigen::Vector3d> seeded_scan_points;
+    seeded_scan_points.reserve(scan_points.size());
+    for (const auto& p : scan_points) seeded_scan_points.push_back(seed_rotation * p);
+
+    // The cached BBS instance keeps the voxel hierarchy resident across
+    // candidates and across requests (localize() resets its per-call state).
+    cache.bbs->set_src_points(seeded_scan_points);
+    cache.bbs->set_trans_search_range(
+      Eigen::Vector3d(
+        c.entry.translation.x() - o.candidate_xy_radius,
+        c.entry.translation.y() - o.candidate_xy_radius,
+        c.entry.translation.z() - o.candidate_z_radius),
+      Eigen::Vector3d(
+        c.entry.translation.x() + o.candidate_xy_radius,
+        c.entry.translation.y() + o.candidate_xy_radius,
+        c.entry.translation.z() + o.candidate_z_radius));
+
+    const double rp = o.roll_pitch_range_deg * M_PI / 180.0;
+    const double yr = o.candidate_yaw_range_deg * M_PI / 180.0;
+    cache.bbs->set_angular_search_range(
+      Eigen::Vector3d(-rp, -rp, -yr),
+      Eigen::Vector3d( rp,  rp,  yr));
+    cache.bbs->set_score_threshold_percentage(o.bbs_score_threshold);
+    cache.bbs->enable_timeout();
+    const double candidate_timeout =
+      std::max(0.10, std::min(o.per_candidate_timeout_sec, remaining));
+    cache.bbs->set_timeout_duration_in_msec(
+      static_cast<int>(candidate_timeout * 1000.0));
+    cache.bbs->localize();
+
+    if (!cache.bbs->has_localized() || cache.bbs->has_timed_out()) continue;
+    const double score =
+      std::clamp(cache.bbs->get_best_score_percentage(), 0.0, 1.0);
+    if (!best.valid || score > best.bbs_score) {
+      best.valid = true;
+      best.candidate = c;
+      const Eigen::Isometry3d residual_pose(cache.bbs->get_global_pose());
+      Eigen::Isometry3d orientation_seed = Eigen::Isometry3d::Identity();
+      orientation_seed.linear() = seed_rotation;
+      best.pose = residual_pose * orientation_seed;
+      best.bbs_score = score;
+      best.elapsed_ms = cache.bbs->get_elapsed_time();
+    }
+
+    // A strong geometric score plus a strong descriptor match is enough to
+    // stop trying weaker descriptor candidates.
+    // Polar Context is the place/yaw selector; BBS only needs to provide a
+    // geometrically useful coarse seed. Final acceptance is intentionally
+    // deferred to GICP fitness/overlap and the ROS-side quality gates.
+    if (score >= 0.65 && c.sector_similarity >= 0.85) break;
+  }
+
+  if (!best.valid) {
+    const auto& first = candidates.front();
+    outcome.json = agt_relocalization::failure_json(
+      "candidate-guided 3D-BBS found no valid pose; top_patch=" +
+      first.entry.patch_name);
+    outcome.code = 3;
+    return outcome;
+  }
+
+  auto local_map_points = crop_local_map(
+    cache.map_points, best.pose.translation(),
+    o.local_map_radius_xy, o.local_map_half_height);
+  const bool full_map_fallback =
+    local_map_points.size() < o.min_local_map_points;
+  const auto& gicp_target =
+    full_map_fallback ? cache.map_points : local_map_points;
+
+  small_gicp::RegistrationSetting setting;
+  setting.num_threads = std::max(1, o.threads);
+  setting.downsampling_resolution = std::min(o.map_leaf, o.scan_leaf);
+  setting.max_correspondence_distance = o.gicp_max_corr;
+  auto result =
+    small_gicp::align(gicp_target, scan_points, best.pose, setting);
+  if (!result.converged || result.num_inliers == 0) {
+    outcome.json = agt_relocalization::failure_json(
+      "small_gicp did not converge after candidate-guided BBS");
+    outcome.code = 4;
+    return outcome;
+  }
+
+  const auto& T = result.T_target_source;
+  const Eigen::Quaterniond q(T.rotation());
+  const Eigen::Quaterniond coarse_q(best.pose.rotation());
+  const double overlap = std::clamp(
+    static_cast<double>(result.num_inliers) /
+    static_cast<double>(scan_points.size()), 0.0, 1.0);
+  const double fitness =
+    result.error / static_cast<double>(
+      std::max<std::size_t>(1, result.num_inliers));
+  const double score = std::clamp(
+    0.50 * best.bbs_score +
+    0.25 * overlap +
+    0.25 * std::max(0.0, best.candidate.sector_similarity),
+    0.0, 1.0);
+
+  std::ostringstream out;
+  out << "{\"success\":true"
+      << ",\"bbs_query_frame_mode\":\"" << o.bbs_query_frame_mode << "\""
+      << ",\"x\":" << T.translation().x()
+      << ",\"y\":" << T.translation().y()
+      << ",\"z\":" << T.translation().z()
+      << ",\"qx\":" << q.x()
+      << ",\"qy\":" << q.y()
+      << ",\"qz\":" << q.z()
+      << ",\"qw\":" << q.w()
+      << ",\"coarse_x\":" << best.pose.translation().x()
+      << ",\"coarse_y\":" << best.pose.translation().y()
+      << ",\"coarse_z\":" << best.pose.translation().z()
+      << ",\"coarse_qx\":" << coarse_q.x()
+      << ",\"coarse_qy\":" << coarse_q.y()
+      << ",\"coarse_qz\":" << coarse_q.z()
+      << ",\"coarse_qw\":" << coarse_q.w()
+      << ",\"score\":" << score
+      << ",\"fitness\":" << fitness
+      << ",\"overlap\":" << overlap
+      << ",\"bbs_score\":" << best.bbs_score
+      << ",\"bbs_elapsed_ms\":" << best.elapsed_ms
+      << ",\"candidate_patch\":\"" << agt_relocalization::json_escape(best.candidate.entry.patch_name) << "\""
+      << ",\"descriptor_ring_distance\":" << best.candidate.ring_distance
+      << ",\"descriptor_similarity\":" << best.candidate.sector_similarity
+      << ",\"descriptor_shift\":" << best.candidate.sector_shift
+      << ",\"descriptor_yaw_seed_deg\":"
+      << best.candidate.yaw_estimate * 180.0 / M_PI
+      << ",\"gicp_target_points\":" << gicp_target.size()
+      << ",\"gicp_full_map_fallback\":"
+      << (full_map_fallback ? "true" : "false")
+      << ",\"map_cache_reused\":"
+      << (cache_reused ? "true" : "false")
+      << "}";
+  outcome.json = out.str();
+  outcome.code = 0;
+  outcome.success = true;
+  return outcome;
+}
+
+void apply_request(const agt_relocalization::ServeRequest& req, Options& o) {
+  o.map = req.get_string("map", o.map);
+  o.scan = req.get_string("scan", o.scan);
+  o.assets_dir = req.get_string("assets_dir", o.assets_dir);
+  o.timeout_sec = req.get_double("timeout_sec", o.timeout_sec);
+  o.map_leaf = req.get_double("map_leaf", o.map_leaf);
+  o.scan_leaf = req.get_double("scan_leaf", o.scan_leaf);
+  o.bbs_score_threshold = req.get_double("bbs_score_threshold", o.bbs_score_threshold);
+  o.roll_pitch_range_deg = req.get_double("roll_pitch_range_deg", o.roll_pitch_range_deg);
+  o.candidate_xy_radius = req.get_double("candidate_xy_radius", o.candidate_xy_radius);
+  o.candidate_z_radius = req.get_double("candidate_z_radius", o.candidate_z_radius);
+  o.candidate_yaw_range_deg =
+    req.get_double("candidate_yaw_range_deg", o.candidate_yaw_range_deg);
+  o.candidate_top_k = req.get_int("candidate_top_k", o.candidate_top_k);
+  o.descriptor_prefilter = req.get_int("descriptor_prefilter", o.descriptor_prefilter);
+  o.per_candidate_timeout_sec =
+    req.get_double("per_candidate_timeout", o.per_candidate_timeout_sec);
+  o.gicp_max_corr = req.get_double("gicp_max_corr", o.gicp_max_corr);
+  o.local_map_radius_xy = req.get_double("local_map_radius_xy", o.local_map_radius_xy);
+  o.local_map_half_height = req.get_double("local_map_half_height", o.local_map_half_height);
+  o.min_local_map_points =
+    req.get_size("min_local_map_points", o.min_local_map_points);
+  o.threads = req.get_int("threads", o.threads);
+  o.bbs_query_frame_mode =
+    req.get_string("bbs_query_frame_mode", o.bbs_query_frame_mode);
+  if (req.has("base_from_body_tx")) o.base_from_body_t.x() = req.get_double("base_from_body_tx", o.base_from_body_t.x());
+  if (req.has("base_from_body_ty")) o.base_from_body_t.y() = req.get_double("base_from_body_ty", o.base_from_body_t.y());
+  if (req.has("base_from_body_tz")) o.base_from_body_t.z() = req.get_double("base_from_body_tz", o.base_from_body_t.z());
+  if (req.has("base_from_body_qx")) o.base_from_body_q.x() = req.get_double("base_from_body_qx", o.base_from_body_q.x());
+  if (req.has("base_from_body_qy")) o.base_from_body_q.y() = req.get_double("base_from_body_qy", o.base_from_body_q.y());
+  if (req.has("base_from_body_qz")) o.base_from_body_q.z() = req.get_double("base_from_body_qz", o.base_from_body_q.z());
+  if (req.has("base_from_body_qw")) o.base_from_body_q.w() = req.get_double("base_from_body_qw", o.base_from_body_q.w());
+}
+
+int serve_loop(const Options& defaults) {
+  MapCache cache;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    QueryOutcome outcome;
+    try {
+      const auto req = agt_relocalization::parse_flat_json(line);
+      if (req.has("op") && req.get_string("op") != "localize") {
+        outcome.json = agt_relocalization::failure_json("unsupported op");
+        outcome.code = 2;
+      } else {
+        Options o = defaults;
+        apply_request(req, o);
+        if (o.map.empty() || o.scan.empty() || o.assets_dir.empty()) {
+          throw std::runtime_error(
+            "serve request requires map, scan and assets_dir");
+        }
+        const bool reused = prepare_cache(o, cache);
+        outcome = run_query(o, cache, reused);
+      }
+    } catch (const std::exception& e) {
+      outcome.json = agt_relocalization::failure_json(e.what());
+      outcome.code = 1;
+      outcome.success = false;
+    }
+    std::cout << outcome.json << std::endl;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -238,236 +612,17 @@ int main(int argc, char** argv) {
       usage();
       return 2;
     }
-    if (o.candidate_top_k <= 0 || o.descriptor_prefilter <= 0 ||
-        o.candidate_xy_radius <= 0.0 || o.candidate_z_radius <= 0.0) {
-      throw std::runtime_error("invalid candidate-search settings");
-    }
-    if (o.bbs_query_frame_mode != "base_link" &&
-        o.bbs_query_frame_mode != "mapping_body") {
-      throw std::runtime_error(
-        "--bbs-query-frame-mode must be base_link or mapping_body");
-    }
-    if (o.bbs_query_frame_mode == "base_link") {
-      std::cerr << "WARN: --bbs-query-frame-mode=base_link is deprecated for "
-                << "formal PGO body-cloud map packages; use mapping_body\n";
-      if (!o.base_from_body_t.allFinite() ||
-          !o.base_from_body_q.coeffs().allFinite() ||
-          o.base_from_body_q.norm() <= 1e-12) {
-        throw std::runtime_error(
-          "base_link compatibility mode requires explicit --base-from-body-* "
-          "arguments from the current mount calibration");
-      }
+    if (o.serve) {
+      return serve_loop(o);
     }
 
-    const fs::path assets(o.assets_dir);
-    const fs::path db_path = assets / "polar_context.db";
-    if (!fs::is_regular_file(db_path)) {
-      throw std::runtime_error(
-        "polar_context.db missing; run build_relocalization_candidates for this map package");
-    }
-
-    agt_relocalization::PolarContextParams descriptor_params;
-    auto db_entries =
-      agt_relocalization::load_polar_context_db(db_path.string(), descriptor_params);
-
-    if (o.bbs_query_frame_mode == "base_link") {
-      // Compatibility path: convert formal T_map_body candidates exactly once
-      // because the source query cloud is in base_link.
-      Eigen::Isometry3d T_base_body = Eigen::Isometry3d::Identity();
-      const Eigen::Quaterniond q_base_body = o.base_from_body_q.normalized();
-      T_base_body.linear() = q_base_body.toRotationMatrix();
-      T_base_body.translation() = o.base_from_body_t;
-      const Eigen::Isometry3d T_body_base = T_base_body.inverse();
-      for (auto& entry : db_entries) {
-        Eigen::Isometry3d T_map_body = Eigen::Isometry3d::Identity();
-        T_map_body.linear() = entry.orientation.normalized().toRotationMatrix();
-        T_map_body.translation() = entry.translation;
-        const Eigen::Isometry3d T_map_base = T_map_body * T_body_base;
-        entry.translation = T_map_base.translation();
-        entry.orientation = Eigen::Quaterniond(T_map_base.rotation()).normalized();
-      }
-    }
-
-    std::string map_for_runtime = o.map;
-    const fs::path ds_map = assets / "global_map_downsampled.pcd";
-    if (fs::is_regular_file(ds_map)) map_for_runtime = ds_map.string();
-
-    const auto map_raw = load_cloud(map_for_runtime);
-    const auto map_cloud =
-      (map_for_runtime == o.map) ? downsample(map_raw, o.map_leaf) : map_raw;
-    const auto scan_cloud = downsample(load_cloud(o.scan), o.scan_leaf);
-    const auto map_points = to_eigen(*map_cloud);
-    const auto scan_points = to_eigen(*scan_cloud);
-    if (scan_points.size() < 300) {
-      throw std::runtime_error("query scan too sparse after downsample");
-    }
-
-    const auto query_descriptor =
-      agt_relocalization::make_polar_context(scan_points, descriptor_params);
-    auto candidates = rank_candidates(
-      query_descriptor, db_entries, descriptor_params, o.descriptor_prefilter);
-    if (candidates.empty()) throw std::runtime_error("descriptor retrieval returned no candidates");
-
-    const auto started = std::chrono::steady_clock::now();
-    CoarseResult best;
-    const int try_count =
-      std::min<int>(o.candidate_top_k, static_cast<int>(candidates.size()));
-
-    for (int i = 0; i < try_count; ++i) {
-      const auto now = std::chrono::steady_clock::now();
-      const double used_sec =
-        std::chrono::duration<double>(now - started).count();
-      const double remaining = o.timeout_sec - used_sec;
-      if (remaining <= 0.15) break;
-
-      const auto& c = candidates[static_cast<std::size_t>(i)];
-      cpu::BBS3D bbs;
-      bbs.set_num_threads(std::max(1, o.threads));
-      if (!bbs.set_voxelmaps_coords(o.assets_dir)) {
-        // Candidate mode is deliberately asset-backed. Building a whole-map
-        // hierarchy online reintroduces the startup latency this path removes.
-        throw std::runtime_error("failed to load BBS voxel assets");
-      }
-
-      // Polar-context retrieval already provides the dominant yaw hypothesis.
-      // Pre-rotate the query by that yaw and let 3D-BBS search only the residual
-      // rotation around identity. This is both faster and avoids an upstream
-      // 3D-BBS hierarchy edge case where a narrow, non-zero absolute angular
-      // interval can be represented as zero rotation at the coarsest levels and
-      // then be pruned before the true residual is introduced.
-      const double candidate_yaw =
-        agt_relocalization::yaw_from_quaternion(c.entry.orientation);
-      const Eigen::Matrix3d yaw_neutral_tilt =
-        Eigen::AngleAxisd(-candidate_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
-        c.entry.orientation.normalized().toRotationMatrix();
-      const Eigen::Matrix3d seed_rotation =
-        Eigen::AngleAxisd(c.yaw_estimate, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
-        yaw_neutral_tilt;
-      std::vector<Eigen::Vector3d> seeded_scan_points;
-      seeded_scan_points.reserve(scan_points.size());
-      for (const auto& p : scan_points) seeded_scan_points.push_back(seed_rotation * p);
-      bbs.set_src_points(seeded_scan_points);
-      bbs.set_trans_search_range(
-        Eigen::Vector3d(
-          c.entry.translation.x() - o.candidate_xy_radius,
-          c.entry.translation.y() - o.candidate_xy_radius,
-          c.entry.translation.z() - o.candidate_z_radius),
-        Eigen::Vector3d(
-          c.entry.translation.x() + o.candidate_xy_radius,
-          c.entry.translation.y() + o.candidate_xy_radius,
-          c.entry.translation.z() + o.candidate_z_radius));
-
-      const double rp = o.roll_pitch_range_deg * M_PI / 180.0;
-      const double yr = o.candidate_yaw_range_deg * M_PI / 180.0;
-      bbs.set_angular_search_range(
-        Eigen::Vector3d(-rp, -rp, -yr),
-        Eigen::Vector3d( rp,  rp,  yr));
-      bbs.set_score_threshold_percentage(o.bbs_score_threshold);
-      bbs.enable_timeout();
-      const double candidate_timeout =
-        std::max(0.10, std::min(o.per_candidate_timeout_sec, remaining));
-      bbs.set_timeout_duration_in_msec(
-        static_cast<int>(candidate_timeout * 1000.0));
-      bbs.localize();
-
-      if (!bbs.has_localized() || bbs.has_timed_out()) continue;
-      const double score =
-        std::clamp(bbs.get_best_score_percentage(), 0.0, 1.0);
-      if (!best.valid || score > best.bbs_score) {
-        best.valid = true;
-        best.candidate = c;
-        const Eigen::Isometry3d residual_pose(bbs.get_global_pose());
-        Eigen::Isometry3d orientation_seed = Eigen::Isometry3d::Identity();
-        orientation_seed.linear() = seed_rotation;
-        best.pose = residual_pose * orientation_seed;
-        best.bbs_score = score;
-        best.elapsed_ms = bbs.get_elapsed_time();
-      }
-
-      // A strong geometric score plus a strong descriptor match is enough to
-      // stop trying weaker descriptor candidates.
-      // Polar Context is the place/yaw selector; BBS only needs to provide a
-      // geometrically useful coarse seed. Final acceptance is intentionally
-      // deferred to GICP fitness/overlap and the ROS-side quality gates.
-      if (score >= 0.65 && c.sector_similarity >= 0.85) break;
-    }
-
-    if (!best.valid) {
-      const auto& first = candidates.front();
-      emit_failure(
-        "candidate-guided 3D-BBS found no valid pose; top_patch=" +
-        first.entry.patch_name);
-      return 3;
-    }
-
-    auto local_map_points = crop_local_map(
-      map_points, best.pose.translation(),
-      o.local_map_radius_xy, o.local_map_half_height);
-    const bool full_map_fallback =
-      local_map_points.size() < o.min_local_map_points;
-    const auto& gicp_target =
-      full_map_fallback ? map_points : local_map_points;
-
-    small_gicp::RegistrationSetting setting;
-    setting.num_threads = std::max(1, o.threads);
-    setting.downsampling_resolution = std::min(o.map_leaf, o.scan_leaf);
-    setting.max_correspondence_distance = o.gicp_max_corr;
-    auto result =
-      small_gicp::align(gicp_target, scan_points, best.pose, setting);
-    if (!result.converged || result.num_inliers == 0) {
-      emit_failure("small_gicp did not converge after candidate-guided BBS");
-      return 4;
-    }
-
-    const auto& T = result.T_target_source;
-    const Eigen::Quaterniond q(T.rotation());
-    const Eigen::Quaterniond coarse_q(best.pose.rotation());
-    const double overlap = std::clamp(
-      static_cast<double>(result.num_inliers) /
-      static_cast<double>(scan_points.size()), 0.0, 1.0);
-    const double fitness =
-      result.error / static_cast<double>(
-        std::max<std::size_t>(1, result.num_inliers));
-    const double score = std::clamp(
-      0.50 * best.bbs_score +
-      0.25 * overlap +
-      0.25 * std::max(0.0, best.candidate.sector_similarity),
-      0.0, 1.0);
-
-    std::cout << "{\"success\":true"
-              << ",\"bbs_query_frame_mode\":\"" << o.bbs_query_frame_mode << "\""
-              << ",\"x\":" << T.translation().x()
-              << ",\"y\":" << T.translation().y()
-              << ",\"z\":" << T.translation().z()
-              << ",\"qx\":" << q.x()
-              << ",\"qy\":" << q.y()
-              << ",\"qz\":" << q.z()
-              << ",\"qw\":" << q.w()
-              << ",\"coarse_x\":" << best.pose.translation().x()
-              << ",\"coarse_y\":" << best.pose.translation().y()
-              << ",\"coarse_z\":" << best.pose.translation().z()
-              << ",\"coarse_qx\":" << coarse_q.x()
-              << ",\"coarse_qy\":" << coarse_q.y()
-              << ",\"coarse_qz\":" << coarse_q.z()
-              << ",\"coarse_qw\":" << coarse_q.w()
-              << ",\"score\":" << score
-              << ",\"fitness\":" << fitness
-              << ",\"overlap\":" << overlap
-              << ",\"bbs_score\":" << best.bbs_score
-              << ",\"bbs_elapsed_ms\":" << best.elapsed_ms
-              << ",\"candidate_patch\":\"" << best.candidate.entry.patch_name << "\""
-              << ",\"descriptor_ring_distance\":" << best.candidate.ring_distance
-              << ",\"descriptor_similarity\":" << best.candidate.sector_similarity
-              << ",\"descriptor_shift\":" << best.candidate.sector_shift
-              << ",\"descriptor_yaw_seed_deg\":"
-              << best.candidate.yaw_estimate * 180.0 / M_PI
-              << ",\"gicp_target_points\":" << gicp_target.size()
-              << ",\"gicp_full_map_fallback\":"
-              << (full_map_fallback ? "true" : "false")
-              << "}" << std::endl;
-    return 0;
+    MapCache cache;
+    const bool reused = prepare_cache(o, cache);
+    const auto outcome = run_query(o, cache, reused);
+    std::cout << outcome.json << std::endl;
+    return outcome.code;
   } catch (const std::exception& e) {
-    emit_failure(e.what());
+    std::cout << agt_relocalization::failure_json(e.what()) << std::endl;
     return 1;
   }
 }

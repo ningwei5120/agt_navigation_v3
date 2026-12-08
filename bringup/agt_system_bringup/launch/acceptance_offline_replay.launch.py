@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -24,6 +24,99 @@ def _include(package: str, launch_file: str, arguments=None, condition=None):
         launch_arguments=(arguments or {}).items(),
         condition=condition,
     )
+
+
+def _find_package_metadata(map_path: Path):
+    for directory in (map_path.parent, *map_path.parents):
+        candidate = directory / 'metadata.yaml'
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _validate_required_files(context):
+    """Require real files, then prove they belong to one validated Map Package.
+
+    A replay gate that silently mixes a PCD, a PGM and relocalization assets
+    from different mapping runs produces meaningless evidence. metadata.yaml is
+    the only authority for cross-asset consistency; its SHA-256 table is
+    enforced whenever it is present above the navigation map.
+    """
+    import os
+
+    navigation_map = Path(os.path.expanduser(
+        LaunchConfiguration('navigation_map').perform(context))).resolve()
+    localization_map = Path(os.path.expanduser(
+        LaunchConfiguration('localization_map').perform(context))).resolve()
+    assets_value = LaunchConfiguration('relocalization_assets').perform(context).strip()
+    assets_dir = Path(os.path.expanduser(assets_value)).resolve() if assets_value else None
+    require_metadata = str(LaunchConfiguration(
+        'require_map_package_metadata').perform(context)).strip().lower() not in (
+            'false', '0', 'no')
+
+    for label, path in (('navigation_map', navigation_map),
+                        ('localization_map', localization_map)):
+        if not path.is_file():
+            raise RuntimeError(
+                f'agt offline replay: {label} file does not exist: {path!r}')
+    if assets_dir is not None and not assets_dir.is_dir():
+        raise RuntimeError(
+            f'agt offline replay: relocalization_assets directory does not exist: {assets_dir!r}')
+
+    metadata = _find_package_metadata(navigation_map)
+    if metadata is None:
+        message = (
+            f'no Map Package metadata.yaml found above {navigation_map}; the three asset '
+            'paths cannot be proven to come from the same package')
+        if require_metadata:
+            raise RuntimeError(
+                f'agt offline replay: {message}. Create a validated Map Package with '
+                'agt_map_manager create_map_package, or set '
+                'require_map_package_metadata:=false for a deliberate loose-asset run.')
+        print(f'[agt offline replay] WARNING: {message}')
+        return []
+
+    try:
+        from agt_map_manager.map_package import validate_package
+    except ImportError as exc:
+        message = f'cannot import agt_map_manager for Map Package validation: {exc}'
+        if require_metadata:
+            raise RuntimeError(
+                f'agt offline replay: {message}. Install agt_map_manager or set '
+                'require_map_package_metadata:=false.')
+        print(f'[agt offline replay] WARNING: {message}')
+        return []
+
+    package = validate_package(metadata, verify_hashes=True)
+    if not package.valid:
+        raise RuntimeError(
+            'agt offline replay: Map Package validation failed: '
+            f'{package.reason} ({metadata})')
+
+    mismatches = []
+    expected_nav = package.assets['navigation_map'].path.resolve()
+    expected_loc = package.assets['localization_map'].path.resolve()
+    if expected_nav != navigation_map:
+        mismatches.append(
+            f'navigation_map={navigation_map} != package navigation_map={expected_nav}')
+    if expected_loc != localization_map:
+        mismatches.append(
+            f'localization_map={localization_map} != package localization_map={expected_loc}')
+    if assets_dir is not None:
+        reloc = package.assets.get('relocalization_assets')
+        if reloc is None:
+            mismatches.append('package metadata does not declare relocalization_assets')
+        elif reloc.path.resolve() != assets_dir:
+            mismatches.append(
+                f'relocalization_assets={assets_dir} != package asset={reloc.path.resolve()}')
+    if mismatches:
+        raise RuntimeError(
+            'agt offline replay: asset paths do not belong to the same Map Package: '
+            + '; '.join(mismatches))
+    print(
+        f'[agt offline replay] Map Package OK: {package.map_id}/{package.map_version} '
+        f'({package.package_path}, sha256 verified)')
+    return []
 
 
 def generate_launch_description():
@@ -45,6 +138,12 @@ def generate_launch_description():
         DeclareLaunchArgument('navigation_map', description='Acceptance Nav2 map.yaml'),
         DeclareLaunchArgument('localization_map', description='Matching localization PCD'),
         DeclareLaunchArgument('relocalization_assets', default_value=''),
+        DeclareLaunchArgument(
+            'require_map_package_metadata', default_value='true',
+            description=(
+                'Fail fast unless the three asset paths match one validated Map Package '
+                '(metadata.yaml + SHA-256). Set false only for a deliberate loose-asset run.')),
+        OpaqueFunction(function=_validate_required_files),
         DeclareLaunchArgument('lidar_topic', default_value='/agt/sensors/lidar/custom'),
         DeclareLaunchArgument('imu_topic', default_value='/agt/sensors/imu/data'),
         DeclareLaunchArgument('bag_rate', default_value='1.0'),
@@ -95,7 +194,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'map_package_dir',
             default_value=(
-                '/home/yangxuan/ros2_ws/maps/'
+                '~/ros2_ws/maps/'
                 'bunker_mid360_mapping_20260901_205036/v003-indexed'),
             description='Frozen v003-indexed package audited by replay_audit.'),
         DeclareLaunchArgument(

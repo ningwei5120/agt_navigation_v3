@@ -1,4 +1,4 @@
-# AGENTS.md — AGT navigation V1 working rules
+# AGENTS.md — AGT navigation V3 working rules
 
 This repository is in rapid field-validation mode. `main` is the normal development branch.
 The current acceptance target is deliberately narrow:

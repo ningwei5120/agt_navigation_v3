@@ -1,0 +1,14 @@
+# Unified tool-actuator interface (picking arm, defoliator, ...).
+# One server implementation per robot category; mission_runtime calls this
+# for mission points that declare a `tool:` block.
+string tool           # pick | defoliate | ...
+string point_id       # current mission point id, for record correlation
+string params_yaml    # tool params as a YAML string (empty allowed)
+
+---
+bool success
+uint16 error_code     # 1300 tool failure; 1301 server unavailable; 1302 goal rejected
+string message
+
+---
+string progress

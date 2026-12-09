@@ -23,8 +23,12 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ActivateMap.srv"
   "srv/DiscardMap.srv"
   "srv/CaptureCamera.srv"
+  "srv/LoadMission.srv"
   "action/GenerateMapPackage.action"
   "action/ExecuteInspectionMission.action"
+  "action/ExecuteTool.action"
+  "msg/FleetTelemetry.msg"
+  "msg/ChassisStatus.msg"
   DEPENDENCIES builtin_interfaces geometry_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

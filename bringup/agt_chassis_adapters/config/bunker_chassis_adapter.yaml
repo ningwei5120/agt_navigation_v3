@@ -1,0 +1,16 @@
+agt_bunker_chassis_adapter:
+  ros__parameters:
+    chassis_profile: bunker_tracked
+    # Unified AGT chassis contract -> Bunker vendor driver input.
+    input_topic: /agt/chassis/cmd_vel
+    output_topic: /mux/cmd_vel
+    publish_rate_hz: 50.0
+    command_timeout_sec: 0.30
+    control_mode_topic: /agt/control/mode
+    e_stop_state_topic: /agt/e_stop/state
+    status_topic: /agt/chassis/status
+    status_rate_hz: 2.0
+    # The Bunker v1 driver exposes neither battery field yet; keep -1
+    # (unknown) until the chassis publishes real values on ChassisStatus.
+    battery_percent: -1.0
+    battery_voltage: -1.0

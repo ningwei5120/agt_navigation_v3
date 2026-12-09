@@ -139,6 +139,9 @@ def generate_launch_description():
     obstacle_rear_sector_enabled = LaunchConfiguration('obstacle_rear_sector_enabled')
     obstacle_statistics_output = LaunchConfiguration('obstacle_statistics_output')
     obstacle_debug_log_interval_sec = LaunchConfiguration('obstacle_debug_log_interval_sec')
+    enable_chassis_adapter = LaunchConfiguration('enable_chassis_adapter')
+    robot_id = LaunchConfiguration('robot_id')
+    robot_name = LaunchConfiguration('robot_name')
 
     default_rviz = os.path.join(
         get_package_share_directory('agt_rviz_patrol'), 'config', 'agt_rviz_demo.rviz')
@@ -185,6 +188,13 @@ def generate_launch_description():
             'enable_map_tracking', default_value='false',
             description='Enable low-rate local-map GICP correction after global localization.'),
         DeclareLaunchArgument('launch_rviz', default_value='true'),
+        DeclareLaunchArgument(
+            'enable_chassis_adapter', default_value='true',
+            description='Bridge /agt/chassis/cmd_vel to the Bunker driver (reference adapter).'),
+        DeclareLaunchArgument(
+            'robot_id', default_value='', description='Fleet telemetry robot id.'),
+        DeclareLaunchArgument(
+            'robot_name', default_value='', description='Fleet telemetry display name.'),
         DeclareLaunchArgument('rviz_config', default_value=default_rviz),
         DeclareLaunchArgument(
             'lidar_topic', default_value='/livox/lidar',
@@ -258,6 +268,15 @@ def generate_launch_description():
             'nav2_params_file': nav2_params_file,
         }),
         include('agt_base_control', 'cmd_vel_guard.launch.py'),
+        # Unified chassis contract -> vendor driver (reference Bunker adapter).
+        # Replace this include with the adapter of a different chassis; the
+        # rest of the stack keeps the same /agt/chassis/cmd_vel contract.
+        include('agt_chassis_adapters', 'bunker_chassis_adapter.launch.py',
+                condition=IfCondition(enable_chassis_adapter)),
+        # One aggregated telemetry stream for the fleet platform (rosbridge).
+        Node(package='agt_navigation_runtime', executable='fleet_telemetry',
+             name='agt_fleet_telemetry', output='screen',
+             parameters=[{'robot_id': robot_id, 'robot_name': robot_name}]),
         include('agt_navigation_runtime', 'runtime.launch.py'),
         include('agt_rviz_patrol', 'rviz_patrol.launch.py', arguments={
             'map_id': map_id,

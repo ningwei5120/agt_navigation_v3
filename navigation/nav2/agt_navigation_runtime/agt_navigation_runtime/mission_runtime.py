@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from collections import deque
+from pathlib import Path
 
 import rclpy
 from action_msgs.msg import GoalStatus
@@ -14,14 +16,16 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from sensor_msgs.msg import NavSatFix
-from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from agt_robot_interfaces.action import ExecuteInspectionMission
+from agt_robot_interfaces.action import ExecuteInspectionMission, ExecuteTool
 from agt_robot_interfaces.msg import LocalizationStatus, MissionStatus
+from agt_robot_interfaces.srv import LoadMission
 from camera_gimbal_interfaces.action import AcquireView
 
 from .mission_schema import load_mission
@@ -91,6 +95,12 @@ class MissionRuntime(Node):
             'localization_hold_grace_sec': 1.0,
             'localization_hold_timeout_sec': 30.0,
             'localization_resume_limit': 3,
+            # Fleet platform integration: mission upload, tool actuator and
+            # the latched emergency stop published by cmd_vel_guard.
+            'mission_upload_dir': '~/ros2_ws/agt_data/missions_upload',
+            'tool_action': '/agt/tool/execute',
+            'tool_server_timeout_sec': 5.0,
+            'e_stop_state_topic': '/agt/e_stop/state',
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -117,9 +127,17 @@ class MissionRuntime(Node):
         self.active_goal_handle = None
         self.active_nav_goal = None
         self.active_camera_goal = None
+        self.active_tool_goal = None
+        self.estop_latched = False
+        self.mission_info = {
+            'mission_id': '', 'state': int(MissionStatus.IDLE),
+            'point_id': '', 'point_index': 0, 'point_count': 0,
+            'error_code': 0, 'detail': '',
+        }
 
         self.nav_client = ActionClient(self, NavigateToPose, self.get_parameter('nav_action').value)
         self.camera_client = ActionClient(self, AcquireView, self.get_parameter('acquire_view_action').value)
+        self.tool_client = ActionClient(self, ExecuteTool, self.get_parameter('tool_action').value)
         self.loopback_client = ActionClient(self, ExecuteInspectionMission, '/agt/mission/execute')
         self.server = ActionServer(
             self, ExecuteInspectionMission, '/agt/mission/execute',
@@ -138,11 +156,24 @@ class MissionRuntime(Node):
             self.on_localization_status,
             20,
         )
+        estop_qos = QoSProfile(depth=10)
+        estop_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.create_subscription(
+            Bool,
+            self.get_parameter('e_stop_state_topic').value,
+            self.on_estop_state,
+            estop_qos,
+        )
         self.create_service(Trigger, '/agt/task/start', self.on_hmi_start)
-        self.create_service(Trigger, '/agt/task/pause', self.on_hmi_pause)
+        self.create_service(SetBool, '/agt/task/pause', self.on_task_pause)
         self.create_service(Trigger, '/agt/task/cancel', self.on_hmi_cancel)
+        self.create_service(LoadMission, '/agt/mission/load', self.on_load_mission)
+        self.create_service(Trigger, '/agt/mission/get_state', self.on_get_state)
 
     def goal_callback(self, _goal):
+        if self.estop_latched:
+            self.get_logger().warning('mission goal rejected: emergency stop is latched')
+            return GoalResponse.REJECT
         return GoalResponse.REJECT if self.active_goal_handle is not None else GoalResponse.ACCEPT
 
     def cancel_callback(self, _goal_handle):
@@ -151,7 +182,7 @@ class MissionRuntime(Node):
         return CancelResponse.ACCEPT
 
     def cancel_active_subgoal(self):
-        for handle in (self.active_nav_goal, self.active_camera_goal):
+        for handle in (self.active_nav_goal, self.active_camera_goal, self.active_tool_goal):
             if handle is not None:
                 try:
                     handle.cancel_goal_async()
@@ -179,8 +210,10 @@ class MissionRuntime(Node):
         response.success, response.message = True, 'mission accepted for execution'
         return response
 
-    def on_hmi_pause(self, _request, response):
-        self.paused = not self.paused
+    def on_task_pause(self, request, response):
+        # Idempotent set-pause: data=true pauses, data=false resumes. Repeated
+        # calls keep the requested state instead of toggling.
+        self.paused = bool(request.data)
         response.success = True
         response.message = 'paused' if self.paused else 'resumed'
         return response
@@ -189,6 +222,49 @@ class MissionRuntime(Node):
         self.cancel_requested = True
         self.cancel_active_subgoal()
         response.success, response.message = True, 'cancel requested'
+        return response
+
+    def on_estop_state(self, msg):
+        latched = bool(msg.data)
+        if latched and not self.estop_latched:
+            self.estop_latched = True
+            self.get_logger().error('emergency stop latched; cancelling mission and subgoals')
+            self.cancel_requested = True
+            self.cancel_active_subgoal()
+            self.publish_text_status('ESTOP', 'latched emergency stop; mission aborted')
+        elif not latched:
+            self.estop_latched = False
+
+    def on_load_mission(self, request, response):
+        name = str(request.file_name).strip()
+        if (not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', name)
+                or not name.endswith(('.yaml', '.yml'))):
+            response.success = False
+            response.message = 'invalid file_name: use [A-Za-z0-9._-] with .yaml/.yml suffix'
+            return response
+        upload_dir = Path(str(self.get_parameter('mission_upload_dir').value)).expanduser()
+        try:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            target = (upload_dir / name).resolve()
+            if target.parent != upload_dir.resolve():
+                raise ValueError('path escape detected')
+            tmp = target.with_name(target.name + '.tmp')
+            tmp.write_text(request.mission_yaml, encoding='utf-8')
+            mission = load_mission(str(tmp))
+            tmp.replace(target)
+            self.pending_hmi_mission = str(target)
+            self.publish_text_status('TASK_LOADED', str(target))
+            response.success = True
+            response.mission_file = str(target)
+            response.message = f'mission {mission.mission_id} validated ({len(mission.points)} point(s))'
+        except Exception as exc:
+            response.success = False
+            response.message = f'load failed: {exc}'
+        return response
+
+    def on_get_state(self, _request, response):
+        response.success = True
+        response.message = json.dumps(self.mission_info, ensure_ascii=False)
         return response
 
     def on_navsat(self, msg):
@@ -267,6 +343,11 @@ class MissionRuntime(Node):
             'point_index': index, 'point_count': count, 'detail': detail,
             'error_code': error_code}, ensure_ascii=False)
         self.hmi_status_pub.publish(text)
+        self.mission_info = {
+            'mission_id': mission_id, 'state': int(state), 'point_id': point_id,
+            'point_index': int(index), 'point_count': int(count),
+            'error_code': int(error_code), 'detail': detail,
+        }
         if goal_handle is not None:
             feedback = ExecuteInspectionMission.Feedback()
             feedback.status = msg
@@ -350,6 +431,12 @@ class MissionRuntime(Node):
         self.cancel_requested = False
         result = ExecuteInspectionMission.Result()
         completed = 0
+        if self.estop_latched:
+            goal_handle.abort()
+            result.success, result.mission_id = False, ''
+            result.completed_points, result.error_code = 0, 500
+            result.message = 'emergency stop latched'
+            return result
         try:
             mission = load_mission(goal_handle.request.mission_file)
             writer = RecordWriter(self.record_root, mission)
@@ -403,6 +490,14 @@ class MissionRuntime(Node):
                     result.completed_points, result.error_code, result.message = completed, 1000, nav_error
                     return result
 
+                if point.transit:
+                    # Transit waypoint: navigate only, no stationary hold,
+                    # settle, tool or views.
+                    self.publish_status(MissionStatus.NAVIGATING, mission.mission_id, point.id, index,
+                                        len(mission.points), 'transit waypoint passed', goal_handle=goal_handle)
+                    completed += 1
+                    continue
+
                 if not await self.wait_for_localization(goal_handle, mission, point, index):
                     if self.cancel_requested or goal_handle.is_cancel_requested:
                         return self.finish_canceled(goal_handle, result, mission.mission_id, completed)
@@ -427,6 +522,19 @@ class MissionRuntime(Node):
                     self.publish_status(MissionStatus.STABILIZING, mission.mission_id, point.id, index,
                                         len(mission.points), f'{stop_detail}; extra settle {settle:.2f}s', goal_handle=goal_handle)
                     await asyncio.sleep(settle)
+
+                if point.tool is not None:
+                    self.publish_status(MissionStatus.TOOLING, mission.mission_id, point.id, index,
+                                        len(mission.points), f'tool {point.tool.name}', goal_handle=goal_handle)
+                    tool_result = await self.execute_tool(point)
+                    writer.append(self.make_tool_record(mission, point, tool_result))
+                    if not tool_result['success'] and point.tool.required:
+                        goal_handle.abort()
+                        result.success, result.mission_id = False, mission.mission_id
+                        result.completed_points = completed
+                        result.error_code = int(tool_result.get('error_code', 1300))
+                        result.message = f'required tool {point.tool.name} failed: {tool_result["message"]}'
+                        return result
 
                 for view in point.views:
                     await self.wait_while_paused(goal_handle, mission, point, index)
@@ -466,7 +574,10 @@ class MissionRuntime(Node):
     def finish_canceled(self, goal_handle, result, mission_id, completed):
         goal_handle.canceled()
         result.success, result.mission_id = False, mission_id
-        result.completed_points, result.error_code, result.message = completed, 400, 'mission canceled'
+        if self.estop_latched:
+            result.completed_points, result.error_code, result.message = completed, 500, 'emergency stop latched'
+        else:
+            result.completed_points, result.error_code, result.message = completed, 400, 'mission canceled'
         return result
 
     async def navigate(self, goal_handle, point):
@@ -547,6 +658,35 @@ class MissionRuntime(Node):
             'image_path': r.image_path, 'image_stamp': r.image_stamp,
             'gimbal_heading': float(r.actual_heading), 'gimbal_roll': float(r.actual_roll),
             'gimbal_pitch': float(r.actual_pitch),
+        }
+
+    async def execute_tool(self, point):
+        timeout = float(self.get_parameter('tool_server_timeout_sec').value)
+        if not self.tool_client.wait_for_server(timeout_sec=timeout):
+            return {'success': False, 'error_code': 1301, 'message': 'ExecuteTool action unavailable'}
+        goal = ExecuteTool.Goal()
+        goal.tool = point.tool.name
+        goal.point_id = point.id
+        goal.params_yaml = point.tool.params_yaml
+        self.active_tool_goal = await self.tool_client.send_goal_async(goal)
+        if not self.active_tool_goal.accepted:
+            self.active_tool_goal = None
+            return {'success': False, 'error_code': 1302, 'message': 'ExecuteTool goal rejected'}
+        wrapped = await self.active_tool_goal.get_result_async()
+        self.active_tool_goal = None
+        if wrapped.result is None:
+            return {'success': False, 'error_code': 1300, 'message': 'ExecuteTool returned no result'}
+        r = wrapped.result
+        return {'success': bool(r.success), 'error_code': int(r.error_code), 'message': str(r.message)}
+
+    def make_tool_record(self, mission, point, tool_result):
+        return {
+            'mission_id': mission.mission_id, 'map_id': mission.map_id,
+            'point_id': point.id, 'view_tag': f'tool:{point.tool.name}',
+            'tool_success': bool(tool_result.get('success')),
+            'tool_error_code': int(tool_result.get('error_code', 0)),
+            'tool_message': str(tool_result.get('message', '')),
+            'image_path': '',
         }
 
     def nearest_rtk(self, stamp_ns):

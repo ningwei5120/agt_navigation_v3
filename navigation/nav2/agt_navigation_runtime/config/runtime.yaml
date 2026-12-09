@@ -26,3 +26,9 @@ mission_runtime:
     stationary_hold_sec: 0.8
     stationary_timeout_sec: 8.0
     odom_freshness_sec: 0.5
+
+    # Fleet platform contract (Mangersoftware via rosbridge).
+    mission_upload_dir: ~/ros2_ws/agt_data/missions_upload
+    e_stop_state_topic: /agt/e_stop/state
+    tool_action: /agt/tool/execute
+    tool_server_timeout_sec: 5.0

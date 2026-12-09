@@ -20,6 +20,7 @@ setup(
     license='Apache-2.0',
     entry_points={'console_scripts': [
         'mission_runtime = agt_navigation_runtime.mission_runtime:main',
+        'fleet_telemetry = agt_navigation_runtime.fleet_telemetry:main',
         'validate_records = agt_navigation_runtime.validate_records:main',
         'generate_demo_report = agt_navigation_runtime.generate_demo_report:main',
         'demo_preflight = agt_navigation_runtime.demo_preflight:main',

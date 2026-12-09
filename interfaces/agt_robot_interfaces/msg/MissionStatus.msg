@@ -7,6 +7,7 @@ uint8 PAUSED=5
 uint8 COMPLETED=6
 uint8 CANCELED=7
 uint8 ERROR=8
+uint8 TOOLING=9
 builtin_interfaces/Time stamp
 uint8 state
 string mission_id

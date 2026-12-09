@@ -23,6 +23,20 @@ class ViewSpec:
 
 
 @dataclass(frozen=True)
+class ToolSpec:
+    """Optional tool-actuator request executed at a mission point.
+
+    params are normalized to a YAML string consumed by the ExecuteTool
+    action server implemented by the robot category
+    (pick / defoliate / ...).
+    """
+    name: str
+    params_yaml: str = ''
+    required: bool = True
+    timeout: float = 0.0
+
+
+@dataclass(frozen=True)
 class PointSpec:
     id: str
     x: float
@@ -30,6 +44,8 @@ class PointSpec:
     yaw: float
     frame_id: str = 'map'
     settle_time: float = 1.0
+    transit: bool = False
+    tool: ToolSpec | None = None
     views: list[ViewSpec] = field(default_factory=list)
 
 
@@ -46,6 +62,27 @@ def _finite(value: Any, name: str) -> float:
     if not math.isfinite(v):
         raise ValueError(f'{name} must be finite')
     return v
+
+
+def _tool_spec(raw: dict, point_id: str) -> ToolSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f'tool block for point {point_id} must be a mapping')
+    name = str(raw.get('name', '')).strip()
+    if not name:
+        raise ValueError(f'tool.name is required for point {point_id}')
+    params = raw.get('params') or {}
+    if isinstance(params, dict):
+        params_yaml = yaml.safe_dump(params, allow_unicode=True, sort_keys=True)
+    else:
+        params_yaml = str(params)
+    return ToolSpec(
+        name=name,
+        params_yaml=params_yaml,
+        required=bool(raw.get('required', True)),
+        timeout=_finite(raw.get('timeout', 0.0), 'tool.timeout'),
+    )
 
 
 def load_mission(path: str) -> MissionSpec:
@@ -92,6 +129,8 @@ def load_mission(path: str) -> MissionSpec:
             yaw=_finite(pose.get('yaw', 0.0), 'pose.yaw'),
             frame_id=str(pose.get('frame_id', 'map')),
             settle_time=_finite(p.get('settle_time', 1.0), 'settle_time'),
+            transit=bool(p.get('transit', False)),
+            tool=_tool_spec(p.get('tool'), point_id),
             views=views,
         ))
     return MissionSpec(mission_id=mission_id, map_id=map_id, points=points, source_file=str(source))

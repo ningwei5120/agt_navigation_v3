@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>agt_fleet_sim</name>
+  <version>0.1.0</version>
+  <description>
+    ROS2-level simulated AGT robot for the fleet platform. Implements the same
+    interfaces as a physical agt_navigation_v3 robot (fleet telemetry, mission
+    load/execute, pause/cancel, latched e-stop, relocalize) so the platform
+    connects through rosbridge exactly like with a real machine.
+  </description>
+  <maintainer email="dev@agt.local">AGT Dev</maintainer>
+  <license>Apache-2.0</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>agt_robot_interfaces</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rosbridge_server</exec_depend>
+
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

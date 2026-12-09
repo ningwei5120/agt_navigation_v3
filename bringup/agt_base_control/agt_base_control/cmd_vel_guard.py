@@ -6,15 +6,19 @@ import rclpy
 from agt_robot_interfaces.msg import LocalizationStatus
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
-from std_msgs.msg import String
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool, String
+from std_srvs.srv import Trigger
 
 
 class CmdVelGuard(Node):
     """Clamp, slew-limit and refresh velocity commands at a fixed rate.
 
     Nav2's velocity smoother publishes /cmd_vel_smoothed. This guard is the
-    only software path expected to publish /mux/cmd_vel to the Bunker driver.
-    It does not publish odometry or TF.
+    only software path expected to publish the unified AGT chassis command
+    topic (/agt/chassis/cmd_vel). The chassis-side adapter bridges that topic
+    to the vendor driver; nothing in the navigation stack talks to a vendor
+    topic directly. It does not publish odometry or TF.
     """
 
     def __init__(self) -> None:
@@ -23,7 +27,9 @@ class CmdVelGuard(Node):
         self.declare_parameter('manual_input_topic', '/agt/hmi/cmd_vel')
         self.declare_parameter('control_mode_topic', '/agt/control/mode')
         self.declare_parameter('default_control_mode', 'navigation')
-        self.declare_parameter('output_topic', '/mux/cmd_vel')
+        # Unified AGT chassis contract; the matching adapter owns the vendor
+        # transport (e.g. agt_chassis_adapters/bunker_chassis_adapter -> /mux/cmd_vel).
+        self.declare_parameter('output_topic', '/agt/chassis/cmd_vel')
         self.declare_parameter('publish_rate_hz', 50.0)
         self.declare_parameter('command_timeout_sec', 0.25)
         self.declare_parameter('localization_status_topic', '/agt/localization/status')
@@ -46,6 +52,7 @@ class CmdVelGuard(Node):
         self.last_localization_rx_ns = 0
         self.localization_status = None
         self._last_gate_reason = None
+        self.estop_latched = False
 
         input_topic = self.get_parameter('input_topic').value
         manual_input_topic = self.get_parameter('manual_input_topic').value
@@ -64,6 +71,20 @@ class CmdVelGuard(Node):
         )
         self.pub = self.create_publisher(Twist, output_topic, 20)
 
+        # Latched emergency stop: once set, motion stays at zero until an
+        # explicit /agt/e_stop/reset. Mode handoffs do NOT clear the latch.
+        estop_qos = QoSProfile(depth=1)
+        estop_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.estop_pub = self.create_publisher(Bool, '/agt/e_stop/state', estop_qos)
+        # The guard is the single authority for the effective control mode:
+        # it publishes the latched mode so telemetry/adapter/HMI see the same
+        # navigation|manual state instead of guessing from subscriptions.
+        self.mode_pub = self.create_publisher(String, control_mode_topic, estop_qos)
+        self.create_service(Trigger, '/agt/e_stop', self._on_estop_set)
+        self.create_service(Trigger, '/agt/e_stop/reset', self._on_estop_reset)
+        self._publish_estop_state()
+        self._publish_control_mode()
+
         rate = max(float(self.get_parameter('publish_rate_hz').value), 1.0)
         self.create_timer(1.0 / rate, self._tick)
         self.get_logger().info(
@@ -74,6 +95,10 @@ class CmdVelGuard(Node):
 
     def _on_cmd(self, msg: Twist) -> None:
         if self.control_mode != 'navigation':
+            return
+        if self.estop_latched:
+            self.target = Twist()
+            self.last_rx_ns = 0
             return
         now_ns = self.get_clock().now().nanoseconds
         localization_ok, _ = self._localization_allows_motion(now_ns)
@@ -89,6 +114,10 @@ class CmdVelGuard(Node):
 
     def _on_manual_cmd(self, msg: Twist) -> None:
         if self.control_mode != 'manual':
+            return
+        if self.estop_latched:
+            self.manual_target = Twist()
+            self.last_manual_rx_ns = 0
             return
         now_ns = self.get_clock().now().nanoseconds
         localization_ok, _ = self._localization_allows_motion(now_ns)
@@ -117,6 +146,7 @@ class CmdVelGuard(Node):
         self.output = Twist()
         self.pub.publish(self.output)
         self.get_logger().info(f'control mode changed to {self.control_mode}; fresh command required')
+        self._publish_control_mode()
 
     def _on_localization_status(self, msg: LocalizationStatus) -> None:
         self.localization_status = msg
@@ -170,6 +200,43 @@ class CmdVelGuard(Node):
         else:
             self.get_logger().warning(f'motion gate CLOSED: {reason}')
 
+    def _publish_estop_state(self) -> None:
+        msg = Bool()
+        msg.data = self.estop_latched
+        self.estop_pub.publish(msg)
+
+    def _publish_control_mode(self) -> None:
+        msg = String()
+        msg.data = self.control_mode
+        self.mode_pub.publish(msg)
+
+    def _on_estop_set(self, _request, response):
+        self.estop_latched = True
+        self.target = Twist()
+        self.manual_target = Twist()
+        self.last_rx_ns = 0
+        self.last_manual_rx_ns = 0
+        self.output = Twist()
+        self.pub.publish(self.output)
+        self._publish_estop_state()
+        self.get_logger().error('EMERGENCY STOP latched; call /agt/e_stop/reset to release')
+        response.success, response.message = True, 'emergency stop latched'
+        return response
+
+    def _on_estop_reset(self, _request, response):
+        if not self.estop_latched:
+            response.success, response.message = True, 'not latched'
+            return response
+        self.estop_latched = False
+        self.target = Twist()
+        self.manual_target = Twist()
+        self.last_rx_ns = 0
+        self.last_manual_rx_ns = 0
+        self._publish_estop_state()
+        self.get_logger().info('emergency stop released; fresh motion commands required')
+        response.success, response.message = True, 'emergency stop released'
+        return response
+
     @staticmethod
     def _clamp(value: float, lo: float, hi: float) -> float:
         return max(lo, min(hi, value))
@@ -183,6 +250,12 @@ class CmdVelGuard(Node):
         return current + max(-step, min(step, delta))
 
     def _tick(self) -> None:
+        if self.estop_latched:
+            self.target = Twist()
+            self.manual_target = Twist()
+            self.output = Twist()
+            self.pub.publish(self.output)
+            return
         now_ns = self.get_clock().now().nanoseconds
         dt = max((now_ns - self.last_tick_ns) / 1e9, 1e-4)
         self.last_tick_ns = now_ns

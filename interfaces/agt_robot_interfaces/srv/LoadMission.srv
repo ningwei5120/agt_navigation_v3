@@ -1,0 +1,10 @@
+# Upload a mission YAML (text) from the fleet platform via rosbridge.
+# mission_runtime writes it into mission_upload_dir after schema validation
+# and returns the robot-local absolute path for /agt/mission/execute.
+string file_name      # [A-Za-z0-9._-], must end with .yaml/.yml; no absolute paths
+string mission_yaml
+
+---
+bool success
+string mission_file   # robot-local absolute path on success
+string message
